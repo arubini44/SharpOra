@@ -107,6 +107,26 @@ public class BufferTests
     }
 
     [Fact]
+    public void Accept_flag_requests_the_out_of_band_check()
+    {
+        var caps = new Capabilities { SupportsOob = true };
+        caps.AdjustForProtocol(319, TnsConst.GsoCanRecvAttention, TnsConst.AcceptFlagCheckOob);
+        Assert.True(caps.SupportsOobCheck);
+    }
+
+    [Fact]
+    public void Reset_oob_control_packet_turns_out_of_band_breaks_off()
+    {
+        var caps = new Capabilities { SupportsOob = true };
+        var r = new ReadBuffer(new Transport { FullPacketSize = true }, caps);
+        // the packet captured from Oracle Database Free: CONTROL, type RESET_OOB (9)
+        byte[] bytes = [0x00, 0x00, 0x00, 0x0A, PacketType.Control, 0x20, 0x00, 0x00, 0x00, 0x09];
+        r.AddPacket(new Packet(bytes, bytes.Length));
+        Assert.False(caps.SupportsOob);
+        Assert.False(r.HasUnreadPackets);
+    }
+
+    [Fact]
     public void Out_of_band_breaks_stay_off_when_the_client_does_not_ask()
     {
         var caps = new Capabilities { SupportsOob = false };

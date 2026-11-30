@@ -225,6 +225,19 @@ internal sealed class OracleSession : IDisposable
         // marker, even when the server supports it
         bool supportsEndOfResponse = Caps.SupportsEndOfResponse;
         Caps.SupportsEndOfResponse = false;
+
+        // if out-of-band breaks were negotiated and the server asks for a
+        // check, send an urgent byte followed by a RESET marker to see if the
+        // server understands it (connection.pyx _connect_phase_two). A
+        // RESET_OOB control packet from the server turns them off again
+        // (ReadBuffer.ProcessControlPacket). Without the check the server
+        // sends RESET_OOB and drops the connection about a minute later.
+        if (Caps.SupportsOob && Caps.SupportsOobCheck)
+        {
+            Transport.SendOobBreak();
+            await SendMarkerAsync(TnsConst.MarkerReset, async).ConfigureAwait(false);
+        }
+
         await ProcessMessageAsync(new ProtocolMessage(this), async, cancellationToken).ConfigureAwait(false);
         await ProcessMessageAsync(new DataTypesMessage(this), async, cancellationToken).ConfigureAwait(false);
         Caps.SupportsEndOfResponse = supportsEndOfResponse;

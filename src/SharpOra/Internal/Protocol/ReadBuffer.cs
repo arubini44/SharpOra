@@ -124,7 +124,11 @@ internal sealed class ReadBuffer
         if (span.Length < TnsConst.PacketHeaderSize + 2)
             return;
         ushort controlType = BinaryPrimitives.ReadUInt16BigEndian(span[TnsConst.PacketHeaderSize..]);
-        if (controlType == TnsConst.ControlInbandNotification && span.Length >= TnsConst.PacketHeaderSize + 10)
+        // out-of-band breaks are not usable on this connection: send breaks
+        // in band (buffer.pyx _process_control_packet)
+        if (controlType == TnsConst.ControlResetOob)
+            _caps.SupportsOob = false;
+        else if (controlType == TnsConst.ControlInbandNotification && span.Length >= TnsConst.PacketHeaderSize + 10)
             PendingErrorNum = (int)BinaryPrimitives.ReadUInt32BigEndian(span[(TnsConst.PacketHeaderSize + 6)..]);
     }
 

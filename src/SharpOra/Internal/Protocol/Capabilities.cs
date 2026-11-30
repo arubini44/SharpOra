@@ -36,6 +36,9 @@ internal sealed class Capabilities
     /// </summary>
     public bool SupportsOob = !OperatingSystem.IsWindows();
 
+    /// <summary>The server wants the client to check out-of-band breaks after ACCEPT.</summary>
+    public bool SupportsOobCheck;
+
     /// <summary>Session data unit, initially 8K until the server accepts a value.</summary>
     public uint Sdu = 8192;
 
@@ -50,6 +53,8 @@ internal sealed class Capabilities
         ProtocolVersion = protocolVersion;
         if (SupportsOob)
             SupportsOob = (protocolOptions & TnsConst.GsoCanRecvAttention) != 0;
+        if ((flags & TnsConst.AcceptFlagCheckOob) != 0)
+            SupportsOobCheck = true;
         if ((flags & TnsConst.AcceptFlagFastAuth) != 0)
             SupportsFastAuth = true;
         if (protocolVersion >= TnsConst.VersionMinEndOfResponse
