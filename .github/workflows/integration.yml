@@ -98,6 +98,27 @@ jobs:
         run: >
           dotnet test --project tests/SharpOra.IntegrationTests
           --configuration Release --no-build --output Detailed
+          --long-running 60
+
+      # What each test session is doing (wait event, blocker, SQL): tells a
+      # database-side wait apart from a client that stopped reading.
+      - name: Database sessions on failure
+        if: failure()
+        run: |
+          docker exec -i -e PW="$ORACLE_SYS_PASSWORD" oracle bash -c \
+            'sqlplus -s -L "sys/${PW}@localhost/FREEPDB1 as sysdba"' <<'SQL'
+          set linesize 400 pagesize 200 trimspool on
+          column event format a40
+          column program format a30
+          column sql_text format a150
+          select s.sid, s.serial#, s.status, s.state, s.event, s.seconds_in_wait secs,
+                 s.blocking_session blocker, s.program, substr(q.sql_text, 1, 150) sql_text
+            from v$session s
+            left join v$sql q on q.sql_id = s.sql_id and q.child_number = s.sql_child_number
+           where s.username = 'SHARPORA'
+           order by s.sid;
+          exit
+          SQL
 
       - name: Database log on failure
         if: failure()
