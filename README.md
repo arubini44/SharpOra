@@ -105,7 +105,7 @@ Parameters bind by name (`:name`). LOB parameters of any size are sent as tempor
 - PL/SQL anonymous blocks and stored procedures, including `OUT`/`IN OUT` parameters and `REF CURSOR` outputs.
 - Oracle errors are raised as `SharpOraException`. `Number` holds the ORA code, and the error offset is included when the server sends one.
 - CLOB/BLOB reads and writes of any size.
-- Connection pool, statement cache, `CommandTimeout`, and `Cancel()`/`CancellationToken`, which interrupt the running call with ORA-01013.
+- Connection pool, statement cache, `CommandTimeout`, and `Cancel()`/`CancellationToken`, which interrupt the running call with ORA-01013. Servers on Linux/Unix notice the interrupt immediately only through an out-of-band break (TCP urgent data). SharpOra uses one when the client is not on Windows and the server allows it, as python-oracledb does. Otherwise the call is interrupted when it completes.
 
 ## Limitations
 

@@ -70,7 +70,13 @@ jobs:
           for i in $(seq 1 90); do
             status=$(docker inspect --format '{{.State.Health.Status}}' oracle)
             echo "health: $status"
-            [ "$status" = "healthy" ] && exit 0
+            if [ "$status" = "healthy" ]; then
+              # connect to the container address, not the published port:
+              # docker-proxy forwards the byte stream but drops TCP urgent
+              # data, so out-of-band breaks would never reach the server
+              echo "ORACLE_HOST=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' oracle)" >> "$GITHUB_ENV"
+              exit 0
+            fi
             sleep 10
           done
           docker logs oracle
@@ -89,12 +95,21 @@ jobs:
           exit
           SQL
 
-      # Detailed output lists passed tests too, so a hanging test can be found
-      # by comparing the log with --list-tests.
+      # The image turns out-of-band breaks off (DISABLE_OOB in sqlnet.ora). A
+      # Unix server without them does not notice a break while a call runs, so
+      # the cancellation tests need them on. New sessions re-read sqlnet.ora.
+      - name: Enable out-of-band breaks
+        run: |
+          docker exec oracle bash -c '
+            f="$ORACLE_HOME/network/admin/sqlnet.ora"
+            if [ -f "$f" ]; then sed -i "/DISABLE_OOB/Id" "$f"; fi'
+
+      # Detailed output lists passed tests too; --long-running names any test
+      # still running after a minute, so a hang shows up in the log.
       - name: Integration tests
         timeout-minutes: 15
         env:
-          SHARPORA_TEST_CONNECTION_FREE: "Data Source=localhost:1521/FREEPDB1;User Id=sharpora;Password=${{ env.ORACLE_APP_PASSWORD }}"
+          SHARPORA_TEST_CONNECTION_FREE: "Data Source=${{ env.ORACLE_HOST }}:1521/FREEPDB1;User Id=sharpora;Password=${{ env.ORACLE_APP_PASSWORD }}"
         run: >
           dotnet test --project tests/SharpOra.IntegrationTests
           --configuration Release --no-build --output Detailed
@@ -107,12 +122,10 @@ jobs:
         run: |
           docker exec -i -e PW="$ORACLE_SYS_PASSWORD" oracle bash -c \
             'sqlplus -s -L "sys/${PW}@localhost/FREEPDB1 as sysdba"' <<'SQL'
-          set linesize 400 pagesize 200 trimspool on
-          column event format a40
-          column program format a30
-          column sql_text format a150
-          select s.sid, s.serial#, s.status, s.state, s.event, s.seconds_in_wait secs,
-                 s.blocking_session blocker, s.program, substr(q.sql_text, 1, 150) sql_text
+          set linesize 1000 pagesize 0 heading off feedback off
+          select s.sid || ' | ' || s.status || ' | ' || s.state || ' | ' || s.event
+                 || ' | wait=' || s.seconds_in_wait || ' | blocker=' || s.blocking_session
+                 || ' | ' || s.program || ' | ' || substr(q.sql_text, 1, 200)
             from v$session s
             left join v$sql q on q.sql_id = s.sql_id and q.child_number = s.sql_child_number
            where s.username = 'SHARPORA'
