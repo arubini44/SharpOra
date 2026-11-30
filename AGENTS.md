@@ -56,7 +56,7 @@ dotnet publish samples/SharpOra.Sample -r win-x64 -p:PublishAot=true   # AOT che
 
 - `ci.yml`: build and unit tests on Ubuntu and Windows, Native AOT publish and run of the sample, `dotnet pack`.
 - `integration.yml`: integration tests against `gvenzl/oracle-free` in Docker, with per-run throwaway credentials. The 12.1 target is not available in CI: run it locally.
-- `release.yml`: on a `v*` tag, builds, tests, packs with the tag as version, pushes to NuGet (`NUGET_API_KEY` secret) and creates a GitHub release.
+- `release.yml`: on a `v*` tag, builds, tests, packs with the tag as version, pushes to NuGet with trusted publishing (OIDC; `NUGET_USER` secret in the `nuget` environment) and creates a GitHub release.
 
 ## Reference implementations
 

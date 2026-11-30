@@ -4,9 +4,11 @@ name: Release
 # e.g. `git tag v0.1.0 && git push origin v0.1.0`. The tag sets the package
 # version (v0.2.0-preview.1 -> 0.2.0-preview.1).
 #
-# Pushing to NuGet requires the secret NUGET_API_KEY (an API key scoped to push
-# the SharpOra package); without it that step is skipped. Optionally protect
-# the "nuget" environment with required reviewers.
+# Pushing to NuGet uses trusted publishing: the job exchanges a GitHub OIDC
+# token for a short-lived API key. It needs a trusted publishing policy on
+# nuget.org for this repository and workflow (environment "nuget"), and the
+# secret NUGET_USER (the nuget.org profile name, not the email) in the "nuget"
+# environment. Optionally protect that environment with required reviewers.
 
 on:
   push:
@@ -14,6 +16,7 @@ on:
 
 permissions:
   contents: write # create the GitHub release
+  id-token: write # OIDC token for NuGet trusted publishing
 
 env:
   DOTNET_NOLOGO: true
@@ -24,8 +27,6 @@ jobs:
   release:
     runs-on: ubuntu-latest
     environment: nuget
-    env:
-      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -51,10 +52,16 @@ jobs:
           dotnet pack src/SharpOra --configuration Release --no-build
           -p:Version=$VERSION --output ./packages
 
-      # Skipped until the NUGET_API_KEY secret is configured: the GitHub
-      # release below is still created, with the packages attached.
+      - name: NuGet login (OIDC)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      # The symbols package (.snupkg) next to each .nupkg is pushed too.
       - name: Push to NuGet
-        if: env.NUGET_API_KEY != ''
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: >
           dotnet nuget push "./packages/*.nupkg"
           --api-key "$NUGET_API_KEY"
