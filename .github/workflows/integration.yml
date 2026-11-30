@@ -84,16 +84,20 @@ jobs:
           whenever sqlerror exit failure
           grant execute on sys.dbms_lock to sharpora;
           grant select on sys.v_$session to sharpora;
+          grant select on sys.v_$open_cursor to sharpora;
           grant alter system to sharpora;
           exit
           SQL
 
+      # Detailed output lists passed tests too, so a hanging test can be found
+      # by comparing the log with --list-tests.
       - name: Integration tests
+        timeout-minutes: 15
         env:
           SHARPORA_TEST_CONNECTION_FREE: "Data Source=localhost:1521/FREEPDB1;User Id=sharpora;Password=${{ env.ORACLE_APP_PASSWORD }}"
         run: >
           dotnet test --project tests/SharpOra.IntegrationTests
-          --configuration Release --no-build
+          --configuration Release --no-build --output Detailed
 
       - name: Database log on failure
         if: failure()

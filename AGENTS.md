@@ -87,7 +87,7 @@ Integration tests read connection strings only from environment variables and sk
 | `SHARPORA_TEST_CONNECTION` | Oracle 12.1 (11G verifier) |
 | `SHARPORA_TEST_CONNECTION_FREE` | Oracle Database Free (12C verifier) |
 
-The test user needs `EXECUTE` on `DBMS_LOCK`, `SELECT` on `V_$SESSION` and `ALTER SYSTEM` for the timeout and killed-session tests (otherwise those tests fail or skip).
+The test user needs `EXECUTE` on `DBMS_LOCK`, `SELECT` on `V_$SESSION` and `V_$OPEN_CURSOR`, and `ALTER SYSTEM` for the timeout, cursor-leak and killed-session tests (otherwise those tests fail or skip).
 
 ## Public API
 
