@@ -1,0 +1,15 @@
+version: 2
+updates:
+  # Test-only packages (xUnit, ODP.NET, Dapper); the library has no dependencies.
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      xunit:
+        patterns: ["xunit*", "Microsoft.NET.Test.Sdk"]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

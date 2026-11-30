@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  build-and-test:
+    name: Build and unit tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - name: Restore
+        run: dotnet restore
+
+      # Warnings are errors (Directory.Build.props), so this also fails on
+      # trim/AOT analyzer warnings in the library.
+      - name: Build
+        run: dotnet build --configuration Release --no-restore
+
+      - name: Unit tests
+        run: dotnet test --project tests/SharpOra.Tests --configuration Release --no-build
+
+  aot-smoke:
+    name: Native AOT smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      # Any trim/AOT warning fails the publish (TreatWarningsAsErrors).
+      - name: Publish sample with Native AOT
+        run: >
+          dotnet publish samples/SharpOra.Sample
+          --configuration Release
+          --runtime linux-x64
+          -p:PublishAot=true
+          -p:TrimmerSingleWarn=false
+          --output ${{ runner.temp }}/aot
+
+      # Without SHARPORA_TEST_CONNECTION the sample prints a usage message and
+      # exits with code 2: enough to prove the native binary starts.
+      - name: Run AOT binary
+        run: |
+          set +e
+          "${{ runner.temp }}/aot/SharpOra.Sample"
+          code=$?
+          if [ "$code" -ne 2 ]; then
+            echo "Expected exit code 2, got $code"
+            exit 1
+          fi
+
+  pack:
+    name: Pack
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      - name: Pack
+        run: dotnet pack src/SharpOra --configuration Release --output ${{ runner.temp }}/packages
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: ${{ runner.temp }}/packages
+          retention-days: 14

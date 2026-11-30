@@ -1,0 +1,27 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SharpOra/SharpOra.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SharpOra.Tests/SharpOra.Tests.csproj" />
+    <Project Path="tests/SharpOra.IntegrationTests/SharpOra.IntegrationTests.csproj" />
+  </Folder>
+  <Folder Name="/samples/">
+    <Project Path="samples/SharpOra.Sample/SharpOra.Sample.csproj" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path=".editorconfig" />
+    <File Path="AGENTS.md" />
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Packages.props" />
+    <File Path="global.json" />
+    <File Path="LICENSE.md" />
+    <File Path="README.md" />
+    <File Path="THIRD-PARTY-NOTICES.md" />
+  </Folder>
+  <Folder Name="/.github/workflows/">
+    <File Path=".github/workflows/ci.yml" />
+    <File Path=".github/workflows/integration.yml" />
+    <File Path=".github/workflows/release.yml" />
+  </Folder>
+</Solution>

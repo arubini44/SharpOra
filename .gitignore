@@ -1,0 +1,53 @@
+# Build output (UseArtifactsOutput puts everything under ./artifacts)
+artifacts/
+bin/
+obj/
+[Pp]ublish/
+*.nupkg
+*.snupkg
+
+# Test results and coverage
+TestResults/
+*.trx
+coverage/
+*.coverage
+*.coveragexml
+coverage*.json
+coverage*.xml
+BenchmarkDotNet.Artifacts/
+
+# IDEs and editors
+.vs/
+.idea/
+*.user
+*.suo
+*.userprefs
+*.DotSettings.user
+*.swp
+*~
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets and local settings: connection strings live in environment variables only
+.env
+.env.*
+*.local.json
+.claude/settings.local.json
+launchSettings.json
+
+# Protocol captures may contain credentials or data
+*.pcap
+*.pcapng
+*.cap
+*.etl
+
+# Logs
+*.log

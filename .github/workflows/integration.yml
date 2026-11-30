@@ -1,0 +1,100 @@
+name: Integration tests
+
+# Runs the integration suite (including the ODP.NET differential tests) against
+# Oracle Database Free in Docker. The Oracle 12.1 target (SHARPORA_TEST_CONNECTION)
+# is not available on hosted runners: its tests are skipped here and must be run
+# locally before a release.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * 1" # weekly, to catch changes in the latest image
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
+
+jobs:
+  oracle-free:
+    name: Oracle Database Free
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.x
+            11.0.x
+
+      # Throwaway passwords, generated per run and masked in the log: nothing
+      # is stored in the repository or in secrets.
+      - name: Generate credentials
+        run: |
+          sys_pw="Sys_$(openssl rand -hex 12)"
+          app_pw="App_$(openssl rand -hex 12)"
+          echo "::add-mask::$sys_pw"
+          echo "::add-mask::$app_pw"
+          echo "ORACLE_SYS_PASSWORD=$sys_pw" >> "$GITHUB_ENV"
+          echo "ORACLE_APP_PASSWORD=$app_pw" >> "$GITHUB_ENV"
+
+      - name: Start Oracle Database Free
+        run: |
+          docker run -d --name oracle -p 1521:1521 \
+            -e ORACLE_PASSWORD="$ORACLE_SYS_PASSWORD" \
+            -e APP_USER=sharpora \
+            -e APP_USER_PASSWORD="$ORACLE_APP_PASSWORD" \
+            --health-cmd healthcheck.sh \
+            --health-interval 10s --health-timeout 10s --health-retries 60 \
+            gvenzl/oracle-free:slim-faststart
+
+      - name: Restore and build (while the database starts)
+        run: |
+          dotnet restore
+          dotnet build --configuration Release --no-restore
+
+      - name: Wait for the database
+        run: |
+          for i in $(seq 1 90); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' oracle)
+            echo "health: $status"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 10
+          done
+          docker logs oracle
+          exit 1
+
+      # Privileges used by the timeout/cancellation and killed-session tests.
+      - name: Grant test privileges
+        run: |
+          docker exec -i -e PW="$ORACLE_SYS_PASSWORD" oracle bash -c \
+            'sqlplus -s -L "sys/${PW}@localhost/FREEPDB1 as sysdba"' <<'SQL'
+          whenever sqlerror exit failure
+          grant execute on sys.dbms_lock to sharpora;
+          grant select on sys.v_$session to sharpora;
+          grant alter system to sharpora;
+          exit
+          SQL
+
+      - name: Integration tests
+        env:
+          SHARPORA_TEST_CONNECTION_FREE: "Data Source=localhost:1521/FREEPDB1;User Id=sharpora;Password=${{ env.ORACLE_APP_PASSWORD }}"
+        run: >
+          dotnet test --project tests/SharpOra.IntegrationTests
+          --configuration Release --no-build
+
+      - name: Database log on failure
+        if: failure()
+        run: docker logs oracle 2>&1 | tail -200

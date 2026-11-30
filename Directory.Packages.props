@@ -1,0 +1,10 @@
+<Project>
+  <ItemGroup>
+    <!-- test-only dependencies: the library itself has no package references -->
+    <PackageVersion Include="xunit.v3" Version="4.0.3" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageVersion Include="Oracle.ManagedDataAccess.Core" Version="23.26.401" />
+    <PackageVersion Include="Dapper" Version="2.1.100" />
+  </ItemGroup>
+</Project>
