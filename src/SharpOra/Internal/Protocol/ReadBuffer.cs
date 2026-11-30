@@ -79,6 +79,24 @@ internal sealed class ReadBuffer
         _pos = _size = 0;
     }
 
+    /// <summary>
+    /// Discards the packets already read but keeps the queued ones. In
+    /// asynchronous mode a receive also queues every packet that is already
+    /// available, so packets after the current response (e.g. the marker that
+    /// answers a late break) may be waiting here: <see cref="Reset"/> would
+    /// lose them and the next read would wait forever.
+    /// </summary>
+    public void DiscardReadPackets()
+    {
+        _packets.RemoveRange(0, _nextPacketIndex);
+        _nextPacketIndex = 0;
+        _savedPacketIndex = 0;
+        _savedPos = 0;
+        _current = null;
+        _data = [];
+        _pos = _size = 0;
+    }
+
     public bool HasUnreadPackets => _nextPacketIndex < _packets.Count;
 
     // ------------------------------------------------------------------

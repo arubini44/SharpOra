@@ -91,6 +91,36 @@ public class BufferTests
     }
 
     [Fact]
+    public void Discarding_read_packets_keeps_a_queued_marker()
+    {
+        // An asynchronous receive queues every packet already available: the
+        // response to a call and the marker answering a late break can arrive
+        // together. Discarding the response must not lose the marker, or the
+        // reset handshake waits forever for a packet that was already received.
+        static Packet MakePacket(byte type, params byte[] payload)
+        {
+            var bytes = new byte[8 + payload.Length];
+            bytes[3] = (byte)bytes.Length; // 32-bit length (FullPacketSize)
+            bytes[4] = type;
+            payload.CopyTo(bytes, 8);
+            return new Packet(bytes, bytes.Length);
+        }
+
+        var r = new ReadBuffer(new Transport { FullPacketSize = true }, new Capabilities { ProtocolVersion = 319 });
+        r.AddPacket(MakePacket(PacketType.Data, 0x20, 0x00, 0x09));
+        r.AddPacket(MakePacket(PacketType.Marker, 1, 0, TnsConst.MarkerBreak));
+        r.MoveToNextPacket();
+        Assert.Equal(PacketType.Data, r.CurrentPacket.Type);
+
+        r.DiscardReadPackets();
+
+        Assert.True(r.HasUnreadPackets);
+        r.MoveToNextPacket();
+        Assert.Equal(PacketType.Marker, r.CurrentPacket.Type);
+        Assert.False(r.HasUnreadPackets);
+    }
+
+    [Fact]
     public void Universal_integers_round_trip_across_packet_boundaries()
     {
         var (w, _) = NewWriter(sdu: 512);

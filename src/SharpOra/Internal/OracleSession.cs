@@ -353,7 +353,7 @@ internal sealed class OracleSession : IDisposable
 
         if (message.FlushOutBinds)
         {
-            ReadBuffer.Reset();
+            ReadBuffer.DiscardReadPackets();
             WriteBuffer.StartRequest(PacketType.Data);
             WriteBuffer.WriteUInt8(MessageType.FlushOutBinds);
             WriteBuffer.EndRequest();
@@ -365,8 +365,9 @@ internal sealed class OracleSession : IDisposable
         if (_breakInProgress)
         {
             // the break was sent after the server completed the call: the
-            // server answers the break with a reset handshake and an error
-            ReadBuffer.Reset();
+            // server answers the break with a reset handshake and an error.
+            // Its marker may already be queued (asynchronous receive): keep it.
+            ReadBuffer.DiscardReadPackets();
             await ReceiveFirstPacketAsync(message, async).ConfigureAwait(false);
             await ProcessResponseAsync(message, async).ConfigureAwait(false);
             _breakInProgress = false;
