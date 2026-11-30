@@ -4,9 +4,9 @@ name: Release
 # e.g. `git tag v0.1.0 && git push origin v0.1.0`. The tag sets the package
 # version (v0.2.0-preview.1 -> 0.2.0-preview.1).
 #
-# Requires the repository secret NUGET_API_KEY (an API key scoped to push the
-# SharpOra package) and, optionally, a protected "nuget" environment with
-# required reviewers.
+# Pushing to NuGet requires the secret NUGET_API_KEY (an API key scoped to push
+# the SharpOra package); without it that step is skipped. Optionally protect
+# the "nuget" environment with required reviewers.
 
 on:
   push:
@@ -24,6 +24,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     environment: nuget
+    env:
+      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -49,10 +51,13 @@ jobs:
           dotnet pack src/SharpOra --configuration Release --no-build
           -p:Version=$VERSION --output ./packages
 
+      # Skipped until the NUGET_API_KEY secret is configured: the GitHub
+      # release below is still created, with the packages attached.
       - name: Push to NuGet
+        if: env.NUGET_API_KEY != ''
         run: >
           dotnet nuget push "./packages/*.nupkg"
-          --api-key "${{ secrets.NUGET_API_KEY }}"
+          --api-key "$NUGET_API_KEY"
           --source https://api.nuget.org/v3/index.json
           --skip-duplicate
 
