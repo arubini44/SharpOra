@@ -97,7 +97,7 @@ jobs:
       - name: Pack
         run: dotnet pack src/SharpOra --configuration Release --output ${{ runner.temp }}/packages
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: packages
           path: ${{ runner.temp }}/packages
