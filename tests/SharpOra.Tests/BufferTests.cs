@@ -91,6 +91,30 @@ public class BufferTests
     }
 
     [Fact]
+    public void Out_of_band_breaks_are_requested_except_on_windows()
+    {
+        Assert.Equal(!OperatingSystem.IsWindows(), new Capabilities().SupportsOob);
+    }
+
+    [Theory]
+    [InlineData(TnsConst.GsoCanRecvAttention | TnsConst.GsoDontCare, true)]
+    [InlineData(TnsConst.GsoDontCare, false)]
+    public void Out_of_band_breaks_need_server_attention_support(int protocolOptions, bool expected)
+    {
+        var caps = new Capabilities { SupportsOob = true };
+        caps.AdjustForProtocol(319, (ushort)protocolOptions, 0);
+        Assert.Equal(expected, caps.SupportsOob);
+    }
+
+    [Fact]
+    public void Out_of_band_breaks_stay_off_when_the_client_does_not_ask()
+    {
+        var caps = new Capabilities { SupportsOob = false };
+        caps.AdjustForProtocol(319, TnsConst.GsoCanRecvAttention, 0);
+        Assert.False(caps.SupportsOob);
+    }
+
+    [Fact]
     public void Discarding_read_packets_keeps_a_queued_marker()
     {
         // An asynchronous receive queues every packet already available: the

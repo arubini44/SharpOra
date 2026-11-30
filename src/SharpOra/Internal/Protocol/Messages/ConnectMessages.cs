@@ -33,6 +33,11 @@ internal sealed class ConnectMessage : Message
         ushort serviceOptions = TnsConst.GsoDontCare;
         uint connectFlags1 = 0, connectFlags2 = 0;
         byte nsiFlags = TnsConst.NsiSupportSecurityReneg | TnsConst.NsiNaDisabled;
+        if (buf.Caps.SupportsOob)
+        {
+            serviceOptions |= TnsConst.GsoCanRecvAttention;
+            connectFlags2 |= TnsConst.ConnectFlagsCheckOob;
+        }
 
         buf.StartRequest(PacketType.Connect, _packetFlags);
         buf.WriteUInt16BE(TnsConst.VersionDesired);

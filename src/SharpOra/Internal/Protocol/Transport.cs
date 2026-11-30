@@ -299,6 +299,25 @@ internal sealed class Transport : IDisposable
         }
     }
 
+    /// <summary>
+    /// Sends an out-of-band break: a single byte of TCP urgent data
+    /// (transport.pyx send_oob_break).
+    /// </summary>
+    public void SendOobBreak()
+    {
+        if (DebugPackets)
+            Console.Error.WriteLine(DateTime.Now.ToString("HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture) + " Sending out of band break");
+        try
+        {
+            Socket.Send([(byte)'!'], SocketFlags.OutOfBand);
+        }
+        catch (Exception e) when (e is SocketException or ObjectDisposedException)
+        {
+            Dispose();
+            throw new SharpOraException("The connection to the database was lost: " + e.Message, SharpOraException.ErrorConnectionClosed, e);
+        }
+    }
+
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
     {
         if (DebugPackets)

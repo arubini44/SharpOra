@@ -59,6 +59,7 @@ internal static class TnsConst
     public const ushort ProtocolCharacteristics = 0x4f98;
     public const int MaxConnectData = 230;
 
+    public const uint ConnectFlagsCheckOob = 0x00000001;
     public const uint AcceptFlagCheckOob = 0x00000001;
     public const uint AcceptFlagFastAuth = 0x10000000;
     public const uint AcceptFlagHasEndOfResponse = 0x02000000;

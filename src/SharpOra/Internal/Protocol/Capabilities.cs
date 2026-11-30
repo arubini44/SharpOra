@@ -25,10 +25,16 @@ internal sealed class Capabilities
     public bool SupportsRequestBoundaries;
 
     /// <summary>
-    /// Out-of-band breaks are never used: python-oracledb disables them on
-    /// Windows and for asyncio, and in-band interrupt markers work everywhere.
+    /// Whether breaks are sent out of band (TCP urgent data). Servers on Unix
+    /// do not look for in-band INTERRUPT markers while a call runs (e.g. during
+    /// dbms_lock.sleep), so only an out-of-band break interrupts it there.
+    /// As in python-oracledb, the client asks for it unless it runs on Windows
+    /// and keeps it only if the server accepts (GSO_CAN_RECV_ATTENTION).
+    /// python-oracledb also disables it for asyncio, whose transports cannot
+    /// send urgent data; SharpOra sends breaks with a blocking socket call in
+    /// both modes, so the same mechanism serves async calls.
     /// </summary>
-    public bool SupportsOob => false;
+    public bool SupportsOob = !OperatingSystem.IsWindows();
 
     /// <summary>Session data unit, initially 8K until the server accepts a value.</summary>
     public uint Sdu = 8192;
@@ -41,8 +47,9 @@ internal sealed class Capabilities
 
     public void AdjustForProtocol(ushort protocolVersion, ushort protocolOptions, uint flags)
     {
-        _ = protocolOptions;
         ProtocolVersion = protocolVersion;
+        if (SupportsOob)
+            SupportsOob = (protocolOptions & TnsConst.GsoCanRecvAttention) != 0;
         if ((flags & TnsConst.AcceptFlagFastAuth) != 0)
             SupportsFastAuth = true;
         if (protocolVersion >= TnsConst.VersionMinEndOfResponse

@@ -367,7 +367,11 @@ internal sealed class OracleSession : IDisposable
             // the break was sent after the server completed the call: the
             // server answers the break with a reset handshake and an error.
             // Its marker may already be queued (asynchronous receive): keep it.
+            // An out-of-band break that arrives after the call is followed by
+            // an INTERRUPT marker, as protocol.pyx _process_message does.
             ReadBuffer.DiscardReadPackets();
+            if (Caps.SupportsOob)
+                await SendMarkerAsync(TnsConst.MarkerInterrupt, async).ConfigureAwait(false);
             await ReceiveFirstPacketAsync(message, async).ConfigureAwait(false);
             await ProcessResponseAsync(message, async).ConfigureAwait(false);
             _breakInProgress = false;
@@ -498,7 +502,24 @@ internal sealed class OracleSession : IDisposable
         _breakInProgress = true;
         try
         {
-            SendMarkerAsync(TnsConst.MarkerInterrupt, async: false).GetAwaiter().GetResult();
+            if (Caps.SupportsOob)
+            {
+                // the write lock keeps the urgent byte out of a request that
+                // another thread may be writing
+                _writeLock.Wait();
+                try
+                {
+                    Transport.SendOobBreak();
+                }
+                finally
+                {
+                    _writeLock.Release();
+                }
+            }
+            else
+            {
+                SendMarkerAsync(TnsConst.MarkerInterrupt, async: false).GetAwaiter().GetResult();
+            }
         }
         catch (SharpOraException)
         {
