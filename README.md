@@ -95,7 +95,7 @@ SharpOra accepts the usual ODP.NET keywords:
 | `ROWID`, `UROWID` | `string` | |
 | `REF CURSOR` (output parameter) | `SharpOraDataReader` | |
 
-Parameters bind by name (`:name`). LOB parameters of any size are sent as temporary LOBs, so the 32 KB `VARCHAR2`/`RAW` limit does not apply to them.
+Parameters bind by name (`:name`) by default. Set `SharpOraCommand.BindByName = false` to bind by position, as ODP.NET does by default: the n-th parameter fills the n-th placeholder and the parameter names are ignored. In SQL every occurrence of a placeholder is a separate position (`:a ... :a` takes two parameters); in PL/SQL a repeated name is one position. LOB parameters of any size are sent as temporary LOBs, so the 32 KB `VARCHAR2`/`RAW` limit does not apply to them.
 
 ## Features
 

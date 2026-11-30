@@ -105,6 +105,42 @@ public class PlsqlTests
             cmd.ExecuteNonQuery();
             Assert.Equal("z1", cmd.Parameters["b"].Value);
         }
+
+        // by position: names are irrelevant, the return value may be anywhere
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.BindByName = false;
+            cmd.CommandType = CommandType.StoredProcedure;
+            cmd.CommandText = proc;
+            cmd.Parameters.Add("x", 3);
+            cmd.Parameters.Add(new SharpOraParameter("x", SharpOraDbType.Varchar2, "w", ParameterDirection.InputOutput) { Size = 50 });
+            cmd.Parameters.Add(new SharpOraParameter { SharpOraDbType = SharpOraDbType.Date, Direction = ParameterDirection.Output });
+            cmd.ExecuteNonQuery();
+            Assert.Equal("w3", cmd.Parameters[1].Value);
+            Assert.Equal(new DateTime(2000, 1, 4), cmd.Parameters[2].Value);
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.BindByName = false;
+            cmd.CommandType = CommandType.StoredProcedure;
+            cmd.CommandText = func;
+            cmd.Parameters.Add("arg", "def");
+            cmd.Parameters.Add(new SharpOraParameter("ret", SharpOraDbType.Varchar2) { Direction = ParameterDirection.ReturnValue, Size = 100 });
+            cmd.ExecuteNonQuery();
+            Assert.Equal("DEF", cmd.Parameters["ret"].Value);
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.BindByName = false;
+            cmd.CommandText = $"begin {proc}(:1, :2, :3); end;";
+            cmd.Parameters.Add("c", 2);
+            cmd.Parameters.Add(new SharpOraParameter("b", SharpOraDbType.Varchar2, "q", ParameterDirection.InputOutput) { Size = 50 });
+            cmd.Parameters.Add(new SharpOraParameter("a", SharpOraDbType.Date) { Direction = ParameterDirection.Output });
+            cmd.ExecuteNonQuery();
+            Assert.Equal("q2", cmd.Parameters["b"].Value);
+        }
     }
 
     [Theory]

@@ -61,8 +61,15 @@ public sealed class SharpOraCommand : DbCommand
 
     /// <summary>
     /// When true (the default) parameters are matched to bind variables by
-    /// name; when false, by position.
+    /// name (<c>:name</c>, case-insensitive unless quoted); extra parameters are ignored.
+    /// When false, by position: the n-th parameter fills the n-th placeholder
+    /// and the counts must match. In SQL each occurrence of a placeholder is a
+    /// position (<c>:a ... :a</c> takes two parameters); in PL/SQL a name used
+    /// several times is a single position. For <see cref="CommandType.StoredProcedure"/>
+    /// the parameters are passed positionally to the procedure, after the
+    /// <see cref="ParameterDirection.ReturnValue"/> parameter if any, and their names are not used.
     /// </summary>
+    /// <remarks>ODP.NET defaults to binding by position; SharpOra defaults to binding by name.</remarks>
     public bool BindByName { get; set; } = true;
 
     /// <summary>
@@ -224,32 +231,67 @@ public sealed class SharpOraCommand : DbCommand
         return conn;
     }
 
-    private string BuildSql()
+    internal string BuildSql()
     {
         if (CommandType == CommandType.Text)
             return _commandText;
         if (CommandType == CommandType.TableDirect)
             return "SELECT * FROM " + _commandText;
         // stored procedure: BEGIN [:ret :=] name(args); END;
+        // The parameters appear in the order of OrderedParameters(), so that
+        // positional binding matches the generated placeholders.
         var sb = new StringBuilder("BEGIN ");
-        var ret = Parameters.Items.FirstOrDefault(p => p.Direction == ParameterDirection.ReturnValue);
-        if (ret is not null)
-            sb.Append(':').Append(BindPlaceholder(ret)).Append(" := ");
-        sb.Append(_commandText).Append('(');
-        bool first = true;
-        foreach (var p in Parameters.Items)
+        var ordered = OrderedParameters();
+        int start = 0;
+        if (ordered.Count > 0 && ordered[0].Direction == ParameterDirection.ReturnValue)
         {
-            if (p.Direction == ParameterDirection.ReturnValue)
-                continue;
-            if (!first)
+            sb.Append(':').Append(BindByName ? BindPlaceholder(ordered[0]) : "1").Append(" := ");
+            start = 1;
+        }
+        sb.Append(_commandText).Append('(');
+        for (int i = start; i < ordered.Count; i++)
+        {
+            var p = ordered[i];
+            if (i > start)
                 sb.Append(", ");
-            first = false;
             if (BindByName)
-                sb.Append(p.NormalizedName.Contains('"') ? p.NormalizedName : QuoteIfNeeded(p.NormalizedName)).Append(" => ");
-            sb.Append(':').Append(BindPlaceholder(p));
+            {
+                sb.Append(p.NormalizedName.Contains('"') ? p.NormalizedName : QuoteIfNeeded(p.NormalizedName)).Append(" => ")
+                    .Append(':').Append(BindPlaceholder(p));
+            }
+            else
+            {
+                // Positional: numbered placeholders, so that parameters with the
+                // same (or no) name stay distinct binds (PL/SQL merges binds that
+                // share a name) and the SQL text, hence the cached cursor, only
+                // depends on the parameter count.
+                sb.Append(':').Append((i + 1).ToString(CultureInfo.InvariantCulture));
+            }
         }
         sb.Append("); END;");
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// The parameters in bind order: for a stored procedure the return value
+    /// comes first (it is the first placeholder of the generated block),
+    /// wherever it is in the collection.
+    /// </summary>
+    private List<SharpOraParameter> OrderedParameters()
+    {
+        var items = Parameters.Items;
+        if (CommandType != CommandType.StoredProcedure)
+            return items;
+        int ret = items.FindIndex(p => p.Direction == ParameterDirection.ReturnValue);
+        if (ret <= 0)
+            return items;
+        var ordered = new List<SharpOraParameter>(items.Count) { items[ret] };
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (i != ret)
+                ordered.Add(items[i]);
+        }
+        return ordered;
     }
 
     private static string BindPlaceholder(SharpOraParameter p)
@@ -335,6 +377,27 @@ public sealed class SharpOraCommand : DbCommand
     private List<(SharpOraParameter Parameter, BindVar Var)> BindParameters(Statement stmt, OracleSession session)
     {
         var result = new List<(SharpOraParameter, BindVar)>();
+        foreach (var (p, infos) in MatchParameters(stmt))
+        {
+            var v = p.CreateBindVar(stmt.IsPlsql);
+            CheckNChar(v, session);
+            foreach (var info in infos)
+                SetVar(stmt, info, v, session);
+            result.Add((p, v));
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Pairs each parameter with the bind placeholders it fills. By name, a
+    /// parameter fills every occurrence of its name and extra parameters are
+    /// ignored. By position, the n-th parameter fills the n-th placeholder; as
+    /// in OCI, a name repeated in SQL is one placeholder per occurrence, while
+    /// in PL/SQL it is a single placeholder.
+    /// </summary>
+    internal List<(SharpOraParameter Parameter, IReadOnlyList<BindInfo> Binds)> MatchParameters(Statement stmt)
+    {
+        var result = new List<(SharpOraParameter, IReadOnlyList<BindInfo>)>(stmt.BindNames.Count);
         if (stmt.Binds.Count == 0)
             return result;
 
@@ -347,25 +410,18 @@ public sealed class SharpOraCommand : DbCommand
             {
                 if (!byName.TryGetValue(name, out var p))
                     throw new SharpOraException($"ORA-01008: not all variables bound (no parameter for bind variable :{name}).", 1008);
-                var v = p.CreateBindVar(stmt.IsPlsql);
-                CheckNChar(v, session);
-                foreach (var info in stmt.BindsByName[name])
-                    SetVar(stmt, info, v, session);
-                result.Add((p, v));
+                result.Add((p, stmt.BindsByName[name]));
             }
         }
         else
         {
-            if (Parameters.Count != stmt.Binds.Count)
-                throw new SharpOraException($"ORA-01008: not all variables bound (the statement has {stmt.Binds.Count} bind variables but {Parameters.Count} parameters were supplied).", 1008);
+            var ordered = OrderedParameters();
+            if (ordered.Count < stmt.Binds.Count)
+                throw new SharpOraException($"ORA-01008: not all variables bound (the statement has {stmt.Binds.Count} bind positions but {ordered.Count} parameters were supplied).", 1008);
+            if (ordered.Count > stmt.Binds.Count)
+                throw new SharpOraException($"ORA-01036: illegal variable name/number (the statement has {stmt.Binds.Count} bind positions but {ordered.Count} parameters were supplied).", 1036);
             for (int i = 0; i < stmt.Binds.Count; i++)
-            {
-                var p = Parameters.Items[i];
-                var v = p.CreateBindVar(stmt.IsPlsql);
-                CheckNChar(v, session);
-                SetVar(stmt, stmt.Binds[i], v, session);
-                result.Add((p, v));
-            }
+                result.Add((ordered[i], [stmt.Binds[i]]));
         }
         return result;
     }
