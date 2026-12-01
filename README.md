@@ -9,7 +9,7 @@ It speaks the Oracle Net (TNS/TTC) wire protocol directly over a socket. You do 
 - **Async first.** Socket I/O is really asynchronous and accepts a `CancellationToken`. Sync methods do not block on async code.
 - **No dependencies.** It uses only the .NET base class library.
 
-> **Status: early development (0.1.0, pre-release).** The API and behaviour may still change, and the package has not been published to NuGet yet. Read [Limitations](#limitations) before using it with real data.
+> **Status: early development (0.1.0, pre-release).** The API and behaviour may still change. Read [Limitations](#limitations) before using it with real data.
 
 ## Requirements
 
