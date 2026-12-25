@@ -8,14 +8,12 @@ namespace SharpOra.Tests;
 /// (encrypt_cbc, decrypt_cbc, get_derived_key from oracledb.thin_impl),
 /// following AuthMessage._generate_verifier step by step with fixed random bytes.
 /// </summary>
-[Collection(nameof(AuthCryptoTests))] // AuthCrypto.RandomBytes is static
 public class AuthCryptoTests
 {
     private static O5LogonResult Run(uint verifierType, string password, string vfr, string sessKey, string? vgen, string? cskSalt, string? sder, string[] random)
     {
         var queue = new Queue<byte[]>(random.Select(Convert.FromHexString));
-        var previous = AuthCrypto.RandomBytes;
-        AuthCrypto.RandomBytes = n =>
+        AuthCrypto.RandomBytesOverride = n =>
         {
             var bytes = queue.Dequeue();
             Assert.Equal(n, bytes.Length);
@@ -27,7 +25,7 @@ public class AuthCryptoTests
         }
         finally
         {
-            AuthCrypto.RandomBytes = previous;
+            AuthCrypto.RandomBytesOverride = null;
         }
     }
 

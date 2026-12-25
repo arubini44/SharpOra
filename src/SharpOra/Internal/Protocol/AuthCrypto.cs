@@ -34,8 +34,15 @@ internal sealed class O5LogonResult
 /// </summary>
 internal static class AuthCrypto
 {
-    /// <summary>Source of randomness; replaceable by unit tests to obtain deterministic vectors.</summary>
-    internal static Func<int, byte[]> RandomBytes { get; set; } = RandomNumberGenerator.GetBytes;
+    /// <summary>
+    /// Replaces the source of randomness on the current thread only, so that
+    /// unit tests obtain deterministic vectors without affecting the logons
+    /// that other tests make at the same time.
+    /// </summary>
+    [ThreadStatic]
+    internal static Func<int, byte[]>? RandomBytesOverride;
+
+    private static byte[] RandomBytes(int count) => RandomBytesOverride?.Invoke(count) ?? RandomNumberGenerator.GetBytes(count);
 
     public static O5LogonResult GenerateVerifier(
         uint verifierType,
