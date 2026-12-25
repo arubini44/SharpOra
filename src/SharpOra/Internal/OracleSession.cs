@@ -46,8 +46,28 @@ internal sealed class OracleSession : IDisposable
     private List<ushort>? _cursorsToClose;
     private List<byte[]>? _tempLobsToClose;
     private int _tempLobsTotalSize;
-    private volatile bool _breakInProgress;
-    private int _busy;
+
+    // what the request being serialized took from the lists above
+    private List<ushort>? _sentCursors;
+    private List<byte[]>? _sentTempLobs;
+
+    /// <summary>How long the server may take to answer a break before the connection is given up.</summary>
+    internal TimeSpan BreakResponseTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    // state of the running operation and call, see SendBreak
+    private readonly Lock _stateLock = new();
+    private bool _busy;
+    private object? _owner;
+    private bool _callInProgress;
+    private bool _callAborted;
+    private bool _breakSent;
+    private bool _cancelRequested;
+    private long _callNumber;
+    private long _breakCallNumber;
+    private Timer? _breakTimer;
+    private TimeSpan? _sessionTimeZoneOffset;
+    private RowBuffer? _spareRows;
+    private bool _ignoreCancel;         // under _stateLock
 
     public OracleSession()
     {
@@ -87,7 +107,8 @@ internal sealed class OracleSession : IDisposable
     public string ServerVersionString { get; private set; } = "";
 
     /// <summary>The session time zone set at logon (fixed offset, like python-oracledb).</summary>
-    public TimeSpan SessionTimeZoneOffset { get; private set; }
+    public TimeSpan SessionTimeZoneOffset => _sessionTimeZoneOffset
+        ?? throw new NotSupportedException("Time zone conversions need a session time zone with a fixed offset, but ORA_SDTZ names a region. Set it to an offset such as +01:00.");
 
     /// <summary>Maximum number of parsed statements kept open per session (0 disables caching).</summary>
     public int StatementCacheSize
@@ -103,8 +124,11 @@ internal sealed class OracleSession : IDisposable
     public async ValueTask OpenAsync(SessionSettings settings, bool async, CancellationToken cancellationToken)
     {
         var descriptor = ConnectDescriptor.Parse(settings.DataSource);
-        var connectTimeout = descriptor.TransportConnectTimeout ?? settings.ConnectTimeout;
-        string program = GetProgramName();
+        // the descriptor may limit the TCP connection alone; the connection
+        // timeout covers everything up to the end of the logon
+        var tcpTimeout = descriptor.TransportConnectTimeout ?? settings.ConnectTimeout;
+        var totalTimeout = tcpTimeout > settings.ConnectTimeout ? tcpTimeout : settings.ConnectTimeout;
+        string program = ProgramName;
         string machine = Environment.MachineName;
         string osUser = Environment.UserName;
         string connectionId = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16));
@@ -125,10 +149,11 @@ internal sealed class OracleSession : IDisposable
             }
             foreach (var address in addresses)
             {
+                using var handshake = Transport.BeginHandshake(totalTimeout, async, cancellationToken);
                 try
                 {
                     var connectString = descriptor.BuildConnectString(address, program, machine, osUser, connectionId);
-                    await ConnectPhaseOneAsync(address, connectString, descriptor, connectTimeout, async, cancellationToken).ConfigureAwait(false);
+                    await ConnectPhaseOneAsync(address, connectString, descriptor, tcpTimeout, async, cancellationToken).ConfigureAwait(false);
                 }
                 catch (Exception e) when (e is SharpOraException or System.Net.Sockets.SocketException or IOException or TimeoutException)
                 {
@@ -136,7 +161,14 @@ internal sealed class OracleSession : IDisposable
                     lastError = e;
                     continue;
                 }
-                await ConnectPhaseTwoAsync(settings, program, machine, osUser, async, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await ConnectPhaseTwoAsync(settings, program, machine, osUser, async).ConfigureAwait(false);
+                }
+                catch (TimeoutException e)
+                {
+                    throw new SharpOraException($"Cannot connect to {settings.DataSource}: {e.Message}", SharpOraException.ErrorConnectionFailed, e);
+                }
                 return;
             }
         }
@@ -161,7 +193,7 @@ internal sealed class OracleSession : IDisposable
         while (true)
         {
             message ??= new ConnectMessage(this, connectString, descriptor.Sdu, packetFlags);
-            await ProcessMessageAsync(message, async, cancellationToken).ConfigureAwait(false);
+            await ProcessMessageAsync(message, async).ConfigureAwait(false);
             byte packetType = ReadBuffer.CurrentPacket.Type;
             if (message.RedirectData is not null)
             {
@@ -219,7 +251,7 @@ internal sealed class OracleSession : IDisposable
     }
 
     private async ValueTask ConnectPhaseTwoAsync(SessionSettings settings, string program, string machine, string osUser,
-        bool async, CancellationToken cancellationToken)
+        bool async)
     {
         // the protocol and data types messages never use the end of response
         // marker, even when the server supports it
@@ -238,11 +270,10 @@ internal sealed class OracleSession : IDisposable
             await SendMarkerAsync(TnsConst.MarkerReset, async).ConfigureAwait(false);
         }
 
-        await ProcessMessageAsync(new ProtocolMessage(this), async, cancellationToken).ConfigureAwait(false);
-        await ProcessMessageAsync(new DataTypesMessage(this), async, cancellationToken).ConfigureAwait(false);
+        await ProcessMessageAsync(new ProtocolMessage(this), async).ConfigureAwait(false);
+        await ProcessMessageAsync(new DataTypesMessage(this), async).ConfigureAwait(false);
         Caps.SupportsEndOfResponse = supportsEndOfResponse;
 
-        SessionTimeZoneOffset = TimeZoneInfo.Local.GetUtcOffset(DateTime.Now);
         var auth = new AuthMessage(this, new AuthParameters
         {
             User = settings.User,
@@ -257,11 +288,11 @@ internal sealed class OracleSession : IDisposable
             Edition = settings.Edition,
             AlterSessionStatement = GetAlterSessionStatement(),
         });
-        await ProcessMessageAsync(auth, async, cancellationToken).ConfigureAwait(false);
+        await ProcessMessageAsync(auth, async).ConfigureAwait(false);
         if (auth.Resend)
         {
             auth.Resend = false;
-            await ProcessMessageAsync(auth, async, cancellationToken).ConfigureAwait(false);
+            await ProcessMessageAsync(auth, async).ConfigureAwait(false);
         }
 
         var data = auth.SessionData;
@@ -288,12 +319,15 @@ internal sealed class OracleSession : IDisposable
         if (!string.IsNullOrEmpty(env))
         {
             tz = env.ToUpperInvariant() is "LOCAL" or "DBTIMEZONE" ? env : "'" + env.Replace("'", "''", StringComparison.Ordinal) + "'";
-            if (TimeSpan.TryParse(env.TrimStart('+'), CultureInfo.InvariantCulture, out var parsed))
-                SessionTimeZoneOffset = env.StartsWith('-') ? -parsed.Duration() : parsed;
+            // the offset of a region depends on the date: it stays unknown
+            _sessionTimeZoneOffset = env.Contains(':', StringComparison.Ordinal) && TimeSpan.TryParse(env.TrimStart('+'), CultureInfo.InvariantCulture, out var parsed)
+                ? parsed
+                : null;
         }
         else
         {
-            var offset = SessionTimeZoneOffset;
+            var offset = TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow);
+            _sessionTimeZoneOffset = offset;
             var sign = offset < TimeSpan.Zero ? "-" : "+";
             var abs = offset.Duration();
             tz = string.Create(CultureInfo.InvariantCulture, $"'{sign}{abs.Hours:D2}:{abs.Minutes:D2}'");
@@ -301,11 +335,15 @@ internal sealed class OracleSession : IDisposable
         return "ALTER SESSION SET TIME_ZONE=" + tz;
     }
 
+    /// <summary>The name of this process, shown in V$SESSION (it does not change: read it once).</summary>
+    private static readonly string ProgramName = GetProgramName();
+
     private static string GetProgramName()
     {
         try
         {
-            var name = Process.GetCurrentProcess().ProcessName;
+            using var process = Process.GetCurrentProcess();
+            var name = process.ProcessName;
             if (!string.IsNullOrEmpty(name))
                 return name;
         }
@@ -325,41 +363,74 @@ internal sealed class OracleSession : IDisposable
     /// <summary>
     /// Sends a message and processes the response. With <paramref name="async"/>
     /// false every operation is a blocking socket call, so the returned
-    /// ValueTask is always already completed.
+    /// ValueTask is always already completed. A call is not cancelled with a
+    /// token but with <see cref="SendBreak"/>: the server has to be told, and
+    /// the response has to be read in any case.
     /// </summary>
-    public async ValueTask ProcessMessageAsync(Message message, bool async, CancellationToken cancellationToken)
+    public async ValueTask ProcessMessageAsync(Message message, bool async)
     {
-        ReadBuffer.IsAsync = async;
-        try
+        while (true)
         {
-            await ProcessMessageCoreAsync(message, async).ConfigureAwait(false);
-        }
-        catch (Exception e) when (e is not SharpOraException { Number: > 0 } && !InConnect)
-        {
-            // Anything other than an Oracle error leaves the protocol in an
-            // unknown state: the session cannot be used any more.
-            MarkBroken();
-            throw;
-        }
-        if (message.ErrorOccurred)
-        {
-            if (message.Retry)
+            ReadBuffer.IsAsync = async;
+            WriteRequest(message);
+            try
             {
-                message.ErrorOccurred = false;
-                await ProcessMessageAsync(message, async, cancellationToken).ConfigureAwait(false);
-                return;
+                await ExchangeAsync(message, async).ConfigureAwait(false);
             }
-            message.CheckAndThrow();
+            catch (Exception) when (!InConnect)
+            {
+                // Errors reported by the server are raised below, once the
+                // response has been read. Anything thrown while reading it
+                // leaves the protocol in an unknown state: the session cannot
+                // be used any more.
+                MarkBroken();
+                throw;
+            }
+            if (!message.ErrorOccurred || !message.Retry)
+                break;
+            message.ErrorOccurred = false;
         }
+        message.CheckAndThrow();
     }
 
-    private async ValueTask ProcessMessageCoreAsync(Message message, bool async)
+    /// <summary>
+    /// Serializes a request. Nothing is sent yet: if a value cannot be
+    /// converted, or the operation has been cancelled, the session stays usable.
+    /// </summary>
+    private void WriteRequest(Message message)
     {
+        lock (_stateLock)
+        {
+            if (_cancelRequested)
+            {
+                _cancelRequested = false;
+                throw new SharpOraException("ORA-01013: user requested cancel of current operation", 1013);
+            }
+        }
         ReadBuffer.Reset();
-        message.Send(WriteBuffer);
-        await FlushAsync(async).ConfigureAwait(false);
+        try
+        {
+            message.Send(WriteBuffer);
+        }
+        catch
+        {
+            WriteBuffer.Abandon();
+            RestorePiggybacks();
+            throw;
+        }
+        _sentCursors = null;
+        _sentTempLobs = null;
+    }
+
+    private async ValueTask ExchangeAsync(Message message, bool async)
+    {
+        await FlushAsync(WriteBuffer, startsCall: true, async).ConfigureAwait(false);
         if (!message.IsOneWay)
         {
+            // With an explicit end of response marker (23ai) the whole response
+            // is awaited before it is parsed: nothing has to be parsed twice.
+            if (async && Caps.SupportsEndOfResponse)
+                await ReadBuffer.ReceiveResponseAsync().ConfigureAwait(false);
             await ReceiveFirstPacketAsync(message, async).ConfigureAwait(false);
             await ProcessResponseAsync(message, async).ConfigureAwait(false);
         }
@@ -370,12 +441,12 @@ internal sealed class OracleSession : IDisposable
             WriteBuffer.StartRequest(PacketType.Data);
             WriteBuffer.WriteUInt8(MessageType.FlushOutBinds);
             WriteBuffer.EndRequest();
-            await FlushAsync(async).ConfigureAwait(false);
+            await FlushAsync(WriteBuffer, startsCall: false, async).ConfigureAwait(false);
             await ReceiveFirstPacketAsync(message, async).ConfigureAwait(false);
             await ProcessResponseAsync(message, async).ConfigureAwait(false);
         }
 
-        if (_breakInProgress)
+        if (!await TryEndCallAsync(async).ConfigureAwait(false))
         {
             // the break was sent after the server completed the call: the
             // server answers the break with a reset handshake and an error.
@@ -387,19 +458,17 @@ internal sealed class OracleSession : IDisposable
                 await SendMarkerAsync(TnsConst.MarkerInterrupt, async).ConfigureAwait(false);
             await ReceiveFirstPacketAsync(message, async).ConfigureAwait(false);
             await ProcessResponseAsync(message, async).ConfigureAwait(false);
-            _breakInProgress = false;
+            EndCall();
         }
 
         TxnInProgress = (message.CallStatus & TnsConst.EocsFlagsTxnInProgress) != 0;
     }
 
-    private ValueTask FlushAsync(bool async) => FlushSerializedAsync(WriteBuffer, async);
-
     /// <summary>
-    /// Sends a buffer while holding the write lock, so that a break marker sent
-    /// from another thread (cancellation) never interleaves with a request.
+    /// Sends a buffer while holding the write lock, so that a break sent from
+    /// another thread (cancellation) never interleaves with a request.
     /// </summary>
-    private async ValueTask FlushSerializedAsync(WriteBuffer buffer, bool async)
+    private async ValueTask FlushAsync(WriteBuffer buffer, bool startsCall, bool async)
     {
         if (async)
             await _writeLock.WaitAsync().ConfigureAwait(false);
@@ -411,6 +480,8 @@ internal sealed class OracleSession : IDisposable
                 await buffer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
             else
                 buffer.Flush();
+            if (startsCall && StartCall())
+                SendBreakLocked();
         }
         finally
         {
@@ -428,12 +499,12 @@ internal sealed class OracleSession : IDisposable
     private async ValueTask ReceiveFirstPacketAsync(Message message, bool async)
     {
         await NextPacketAsync(async).ConfigureAwait(false);
-        var packet = ReadBuffer.CurrentPacket;
-        if (packet.Type == PacketType.Marker)
+        byte packetType = ReadBuffer.CurrentPacket.Type;
+        if (packetType == PacketType.Marker)
         {
             await ResetAsync(async).ConfigureAwait(false);
         }
-        else if (packet.Type == PacketType.Refuse)
+        else if (packetType == PacketType.Refuse)
         {
             ReadBuffer.SkipRaw(2);
             ushort length = ReadBuffer.ReadUInt16BE();
@@ -470,6 +541,9 @@ internal sealed class OracleSession : IDisposable
     /// </summary>
     private async ValueTask ResetAsync(bool async)
     {
+        // a break sent after our RESET marker would interrupt the next call
+        lock (_stateLock)
+            _callAborted = true;
         await SendMarkerAsync(TnsConst.MarkerReset, async).ConfigureAwait(false);
         byte packetType;
         while (true)
@@ -489,54 +563,248 @@ internal sealed class OracleSession : IDisposable
             await NextPacketAsync(async).ConfigureAwait(false);
             packetType = ReadBuffer.CurrentPacket.Type;
         }
-        _breakInProgress = false;
+        lock (_stateLock)
+            _breakSent = false; // answered
     }
 
-    private async ValueTask SendMarkerAsync(byte markerType, bool async)
+    private ValueTask SendMarkerAsync(byte markerType, bool async) =>
+        FlushAsync(CreateMarker(markerType), startsCall: false, async);
+
+    private WriteBuffer CreateMarker(byte markerType)
     {
-        var buf = new WriteBuffer(Transport, Caps);
+        var buf = new WriteBuffer(Transport, Caps, 64);
         buf.StartRequest(PacketType.Marker);
         buf.WriteUInt8(1);
         buf.WriteUInt8(0);
         buf.WriteUInt8(markerType);
         buf.EndRequest();
-        await FlushSerializedAsync(buf, async).ConfigureAwait(false);
+        return buf;
+    }
+
+    // ------------------------------------------------------------------
+    // operations and cancellation
+    //
+    // An operation (EnterBusy ... ExitBusy) is what the application sees: it
+    // makes zero or more calls, i.e. round trips. A break is only sent while a
+    // call is in progress: the server would hold on to any other one and
+    // interrupt the next call, which may belong to somebody else when the
+    // session comes from a pool. Between two calls a cancellation is only
+    // noted, and stops the next call before it is sent.
+    // ------------------------------------------------------------------
+
+    /// <summary>The request has been sent. Returns true if a break must follow it at once.</summary>
+    private bool StartCall()
+    {
+        lock (_stateLock)
+        {
+            _callInProgress = true;
+            _callAborted = false;
+            _breakSent = false;
+            bool cancel = _cancelRequested;
+            _cancelRequested = false;
+            _breakSent = cancel;
+            return cancel;
+        }
+    }
+
+    /// <summary>
+    /// The response has been read. Returns false if a break was sent in the
+    /// meantime: its answer must be read before the call can end.
+    /// </summary>
+    private async ValueTask<bool> TryEndCallAsync(bool async)
+    {
+        // breaks are sent with the write lock held: past this point a break has
+        // either been sent completely or will not be sent for this call
+        if (async)
+            await _writeLock.WaitAsync().ConfigureAwait(false);
+        else
+            _writeLock.Wait();
+        try
+        {
+            lock (_stateLock)
+            {
+                if (_breakSent)
+                    return false;
+            }
+            EndCall();
+            return true;
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private void EndCall()
+    {
+        lock (_stateLock)
+        {
+            _callInProgress = false;
+            _breakSent = false;
+            _callNumber++;
+        }
+        _breakTimer?.Change(Timeout.Infinite, Timeout.Infinite);
     }
 
     /// <summary>
     /// Asks the server to interrupt the call in progress (cancellation or
-    /// timeout). Called from another thread while a call is running; the
-    /// running call then receives ORA-01013.
+    /// timeout). Called from any thread; the running call then receives
+    /// ORA-01013. Does nothing when no operation is running, or when the
+    /// running one belongs to another <paramref name="owner"/>.
     /// </summary>
-    public void SendBreak()
+    public void SendBreak(object? owner = null)
     {
-        if (_breakInProgress || IsBroken || !Transport.IsConnected)
+        // a request that cannot be written for this long means a dead network
+        if (!_writeLock.Wait(BreakResponseTimeout))
+        {
+            Transport.Abort();
             return;
-        _breakInProgress = true;
+        }
+        try
+        {
+            lock (_stateLock)
+            {
+                if (!_busy || _ignoreCancel || IsBroken || (owner is not null && !ReferenceEquals(owner, _owner)))
+                    return;
+                if (!_callInProgress)
+                {
+                    _cancelRequested = true;
+                    return;
+                }
+                if (_breakSent || _callAborted)
+                    return;
+                _breakSent = true;
+            }
+            SendBreakLocked();
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private void SendBreakLocked()
+    {
         try
         {
             if (Caps.SupportsOob)
-            {
-                // the write lock keeps the urgent byte out of a request that
-                // another thread may be writing
-                _writeLock.Wait();
-                try
-                {
-                    Transport.SendOobBreak();
-                }
-                finally
-                {
-                    _writeLock.Release();
-                }
-            }
+                Transport.SendOobBreak();
             else
-            {
-                SendMarkerAsync(TnsConst.MarkerInterrupt, async: false).GetAwaiter().GetResult();
-            }
+                CreateMarker(TnsConst.MarkerInterrupt).Flush();
         }
         catch (SharpOraException)
         {
-            // the connection is going away; the running call will notice
+            return; // the connection is going away; the running call will notice
+        }
+        // a server that can no longer be reached does not answer the break
+        // either: do not leave the caller waiting forever
+        long call;
+        lock (_stateLock)
+        {
+            call = _callNumber;
+            _breakTimer ??= new Timer(static s => ((OracleSession)s!).OnBreakNotAnswered(), this, Timeout.Infinite, Timeout.Infinite);
+            _breakCallNumber = call;
+        }
+        _breakTimer.Change(BreakResponseTimeout, Timeout.InfiniteTimeSpan);
+    }
+
+    private void OnBreakNotAnswered()
+    {
+        lock (_stateLock)
+        {
+            if (!_callInProgress || _callNumber != _breakCallNumber)
+                return;
+        }
+        Transport.Abort();
+    }
+
+    /// <summary>
+    /// Starts an operation: guards against concurrent use of one connection
+    /// from several threads, and connects the token and the timeout (seconds,
+    /// 0 = none) to <see cref="SendBreak"/>.
+    /// </summary>
+    public Operation BeginOperation(object? owner = null, CancellationToken cancellationToken = default, int timeoutSeconds = 0)
+    {
+        EnterBusy(owner);
+        var timeout = timeoutSeconds > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds)) : null;
+        return new Operation(this, cancellationToken, timeout, timeoutSeconds);
+    }
+
+    private void EnterBusy(object? owner)
+    {
+        lock (_stateLock)
+        {
+            if (_busy)
+                throw new InvalidOperationException("The connection is already in use by another operation. A SharpOraConnection does not support concurrent operations: finish or dispose the open reader first.");
+            _busy = true;
+            _owner = owner;
+            _cancelRequested = false;
+        }
+    }
+
+    private void ExitBusy()
+    {
+        lock (_stateLock)
+        {
+            _busy = false;
+            _owner = null;
+            _cancelRequested = false;
+        }
+    }
+
+    /// <summary>A running operation; dispose it to end it.</summary>
+    internal readonly struct Operation : IDisposable
+    {
+        private static readonly Action<object?> Break = static s => ((OracleSession)s!).SendBreak();
+
+        private readonly OracleSession _session;
+        private readonly CancellationToken _token;
+        private readonly CancellationTokenRegistration _tokenRegistration;
+        private readonly CancellationTokenSource? _timeout;
+        private readonly CancellationTokenRegistration _timeoutRegistration;
+        private readonly int _timeoutSeconds;
+
+        public Operation(OracleSession session, CancellationToken token, CancellationTokenSource? timeout, int timeoutSeconds)
+        {
+            _session = session;
+            _token = token;
+            _timeout = timeout;
+            _timeoutSeconds = timeoutSeconds;
+            // with a token already cancelled the callback runs at once, and the
+            // first call is not even sent
+            if (token.CanBeCanceled)
+                _tokenRegistration = token.UnsafeRegister(Break, session);
+            if (timeout is not null)
+                _timeoutRegistration = timeout.Token.UnsafeRegister(Break, session);
+        }
+
+        /// <summary>
+        /// The exception to raise instead of <paramref name="e"/> when it is the
+        /// effect of the token or of the timeout, otherwise null.
+        /// </summary>
+        public Exception? Translate(SharpOraException e)
+        {
+            // the connection is closed if the server did not answer the break
+            bool isClosed = e.Number == SharpOraException.ErrorConnectionClosed;
+            if (e.Number != 1013 && !isClosed)
+                return null;
+            if (_token.IsCancellationRequested)
+                return new OperationCanceledException("The command was cancelled.", e, _token);
+            if (_timeout is not { IsCancellationRequested: true })
+                return null;
+            return isClosed
+                ? new SharpOraException($"The command timed out after {_timeoutSeconds} seconds and the database did not answer the request to interrupt it; the connection has been closed.", SharpOraException.ErrorCallTimeout, e)
+                : new SharpOraException($"ORA-01013: The command timed out after {_timeoutSeconds} seconds.", 1013, e);
+        }
+
+        public void Dispose()
+        {
+            // waits for a callback that is already running, so that it cannot
+            // affect the next operation
+            _tokenRegistration.Dispose();
+            _timeoutRegistration.Dispose();
+            _timeout?.Dispose();
+            _session.ExitBusy();
         }
     }
 
@@ -544,29 +812,122 @@ internal sealed class OracleSession : IDisposable
     // simple calls
     // ------------------------------------------------------------------
 
-    public ValueTask PingAsync(bool async, CancellationToken cancellationToken) =>
-        ProcessMessageAsync(new SimpleFunctionMessage(this, TtcFunction.Ping), async, cancellationToken);
+    public ValueTask PingAsync(bool async) =>
+        ProcessMessageAsync(new SimpleFunctionMessage(this, TtcFunction.Ping), async);
 
-    public ValueTask CommitAsync(bool async, CancellationToken cancellationToken) =>
-        ProcessMessageAsync(new SimpleFunctionMessage(this, TtcFunction.Commit), async, cancellationToken);
+    public ValueTask CommitAsync(bool async) =>
+        ProcessMessageAsync(new SimpleFunctionMessage(this, TtcFunction.Commit), async);
 
-    public ValueTask RollbackAsync(bool async, CancellationToken cancellationToken) =>
-        ProcessMessageAsync(new SimpleFunctionMessage(this, TtcFunction.Rollback), async, cancellationToken);
-
-    /// <summary>Logs off and closes the socket. Errors are swallowed: the session is going away anyway.</summary>
-    public async ValueTask CloseAsync(bool async)
+    /// <summary>Rolls back. A cancellation has no effect on it: undoing the work is what the caller of a cancelled command needs.</summary>
+    public async ValueTask RollbackAsync(bool async)
     {
-        if (IsOpen)
+        lock (_stateLock)
         {
-            try
+            _cancelRequested = false;
+            _ignoreCancel = true;
+        }
+        try
+        {
+            await ProcessMessageAsync(new SimpleFunctionMessage(this, TtcFunction.Rollback), async).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_stateLock)
+                _ignoreCancel = false;
+        }
+    }
+
+    /// <summary>
+    /// Checks an idle session without a round trip: reads what the server may
+    /// have sent since the last call (a notification, or the end of the
+    /// connection), as pool.pyx _check_connection does.
+    /// </summary>
+    public bool CheckIdle()
+    {
+        if (!IsOpen || ReadBuffer.PendingErrorNum != 0 || ReadBuffer.HasUnreadPackets)
+            return false;
+        try
+        {
+            while (Transport.HasDataReady)
             {
-                await ProcessMessageAsync(new SimpleFunctionMessage(this, TtcFunction.Logoff), async, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception e) when (e is SharpOraException or IOException or TimeoutException or OperationCanceledException)
-            {
+                // only control packets are expected here
+                if (!Transport.TryReadAvailablePacket(out var packet) || packet.Type != PacketType.Control)
+                    return false;
+                ReadBuffer.AddPacket(packet);
             }
         }
+        catch (Exception e) when (e is SharpOraException or System.Net.Sockets.SocketException or ObjectDisposedException)
+        {
+            return false;
+        }
+        return ReadBuffer.PendingErrorNum == 0;
+    }
+
+    /// <summary>Releases oversized buffers before the session goes back to the pool.</summary>
+    public void TrimBuffers()
+    {
+        ReadBuffer.Trim();
+        WriteBuffer.Trim();
+        if (_spareRows is { Capacity: > 256 * 1024 })
+            _spareRows = null;
+    }
+
+    // ------------------------------------------------------------------
+    // row storage, reused by the cursors of the session
+    // ------------------------------------------------------------------
+
+    public RowBuffer RentRowBuffer() => Interlocked.Exchange(ref _spareRows, null) ?? new RowBuffer();
+
+    public void ReturnRowBuffer(RowBuffer rows)
+    {
+        if (rows.Capacity > 8 * 1024 * 1024)
+            return; // exceptionally large rows
+        rows.Clear();
+        Interlocked.Exchange(ref _spareRows, rows);
+    }
+
+    /// <summary>Logs off and closes the socket. Errors are swallowed: the session is going away anyway.</summary>
+    /// <summary>
+    /// Logs off and closes the socket. If another thread is using the session
+    /// its call fails; a server that does not answer is not waited for long.
+    /// </summary>
+    public async ValueTask CloseAsync(bool async)
+    {
+        if (IsOpen && !IsBusy)
+            await TryCallAsync(TtcFunction.Logoff, async).ConfigureAwait(false);
         Dispose();
+    }
+
+    /// <summary>Rolls back before the session is given to somebody else; false if that is not possible.</summary>
+    public ValueTask<bool> TryRollbackAsync(bool async) => TryCallAsync(TtcFunction.Rollback, async);
+
+    /// <summary>Makes a call that nobody can cancel: if it takes too long the connection is dropped.</summary>
+    private async ValueTask<bool> TryCallAsync(byte function, bool async)
+    {
+        using var deadline = new Timer(static s => ((OracleSession)s!).Transport.Abort(), this, CleanupTimeout, Timeout.InfiniteTimeSpan);
+        try
+        {
+            using (BeginOperation())
+                await ProcessMessageAsync(new SimpleFunctionMessage(this, function), async).ConfigureAwait(false);
+            return IsOpen;
+        }
+        catch (Exception e) when (e is SharpOraException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Time allowed for the calls made while closing a connection.</summary>
+    internal static TimeSpan CleanupTimeout { get; set; } = TimeSpan.FromSeconds(10);
+
+    /// <summary>An operation is running, on this or on another thread.</summary>
+    public bool IsBusy
+    {
+        get
+        {
+            lock (_stateLock)
+                return _busy;
+        }
     }
 
     public void MarkBroken()
@@ -574,15 +935,6 @@ internal sealed class OracleSession : IDisposable
         IsBroken = true;
         Transport.Dispose();
     }
-
-    /// <summary>Guards against concurrent use of one connection from several threads.</summary>
-    public void EnterBusy()
-    {
-        if (Interlocked.Exchange(ref _busy, 1) != 0)
-            throw new InvalidOperationException("The connection is already in use by another operation. A SharpOraConnection does not support concurrent operations: finish or dispose the open reader first.");
-    }
-
-    public void ExitBusy() => Volatile.Write(ref _busy, 0);
 
     // ------------------------------------------------------------------
     // resources released with the next request
@@ -604,10 +956,21 @@ internal sealed class OracleSession : IDisposable
     {
         lock (_pendingLock)
         {
-            var list = _cursorsToClose;
+            _sentCursors = _cursorsToClose;
             _cursorsToClose = null;
-            return list;
+            return _sentCursors;
         }
+    }
+
+    /// <summary>The request that carried these resources was not sent: keep them for the next one.</summary>
+    private void RestorePiggybacks()
+    {
+        foreach (var id in _sentCursors ?? [])
+            AddCursorToClose(id);
+        foreach (var locator in _sentTempLobs ?? [])
+            AddTempLobToClose(locator);
+        _sentCursors = null;
+        _sentTempLobs = null;
     }
 
     public void AddTempLobToClose(byte[] locator)
@@ -623,17 +986,18 @@ internal sealed class OracleSession : IDisposable
     {
         lock (_pendingLock)
         {
-            var list = _tempLobsToClose;
+            _sentTempLobs = _tempLobsToClose;
             totalSize = _tempLobsTotalSize;
             _tempLobsToClose = null;
             _tempLobsTotalSize = 0;
-            return list;
+            return _sentTempLobs;
         }
     }
 
     public void Dispose()
     {
         IsBroken = true;
+        _breakTimer?.Dispose();
         Transport.Dispose();
     }
 }

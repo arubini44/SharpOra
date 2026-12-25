@@ -4,6 +4,7 @@ using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using SharpOra.Internal;
 using SharpOra.Internal.Protocol;
 using SharpOra.Internal.Protocol.Codecs;
@@ -11,41 +12,72 @@ using SharpOra.Internal.Protocol.Messages;
 
 namespace SharpOra;
 
-/// <summary>Reads the rows of a query or of a REF CURSOR, forward only.</summary>
+/// <summary>Reads the rows of a query, of a REF CURSOR or of the result sets returned by a PL/SQL block, forward only.</summary>
 public sealed class SharpOraDataReader : DbDataReader
 {
     private readonly SharpOraConnection _connection;
     private readonly SharpOraCommand? _command;
-    private readonly CursorState? _cursor;
     private readonly CommandBehavior _behavior;
     private readonly bool _ownsStatement;
-    private readonly bool _isRefCursor;
+    private readonly bool _closesCursor;
     private readonly int _recordsAffected;
+    private readonly List<CursorState>? _results;   // implicit results; _cursor is the current one
+    private readonly Statement? _resultsOwner;      // the PL/SQL block: closing its cursor would close the results
+    private int _resultIndex;
+    private CursorState? _cursor;
+
+    // the current batch: refreshed after every fetch, cleared on close
+    private FetchVar[] _vars = [];
+    private RowBuffer? _rows;
     private int _row = -1;
     private bool _closed;
     private bool _readAny;
 
     internal SharpOraDataReader(SharpOraConnection connection, SharpOraCommand? command, CursorState? cursor, CommandBehavior behavior,
-        bool ownsStatement, int recordsAffected, bool isRefCursor = false)
+        bool ownsStatement, int recordsAffected = -1, bool closesCursor = false)
     {
         _connection = connection;
         _command = command;
-        _cursor = cursor;
         _behavior = behavior;
         _ownsStatement = ownsStatement;
         _recordsAffected = recordsAffected;
-        _isRefCursor = isRefCursor;
+        _closesCursor = closesCursor;
+        SetCursor(cursor);
+    }
+
+    /// <summary>Creates a reader for the result sets returned by a PL/SQL block.</summary>
+    internal SharpOraDataReader(SharpOraConnection connection, SharpOraCommand command, List<CursorState> results, Statement resultsOwner, CommandBehavior behavior)
+        : this(connection, command, results[0], behavior, ownsStatement: false, closesCursor: true)
+    {
+        _results = results;
+        _resultsOwner = resultsOwner;
     }
 
     internal static SharpOraDataReader Empty(SharpOraConnection connection, SharpOraCommand? command, CommandBehavior behavior, int recordsAffected) =>
-        new(connection, command, null, behavior, ownsStatement: false, recordsAffected);
+        new(connection, command, cursor: null, behavior, ownsStatement: false, recordsAffected);
+
+    /// <summary>Creates a reader with columns but no rows.</summary>
+    internal static SharpOraDataReader Schema(SharpOraConnection connection, SharpOraCommand command, FetchVar[] columns, CommandBehavior behavior) =>
+        new(connection, command, cursor: null, behavior, ownsStatement: false) { _vars = columns };
+
+    private void SetCursor(CursorState? cursor)
+    {
+        _cursor = cursor;
+        _row = -1;
+        _readAny = false;
+        RefreshBatch();
+    }
+
+    private void RefreshBatch()
+    {
+        _vars = _cursor?.Statement.FetchVars ?? [];
+        _rows = _cursor?.Rows;
+    }
 
     private OracleSession Session => _connection.Session;
 
-    private FetchVar[] Vars => _cursor?.Statement.FetchVars ?? [];
-
     /// <inheritdoc />
-    public override int FieldCount => Vars.Length;
+    public override int FieldCount => _vars.Length;
 
     /// <inheritdoc />
     public override int Depth => 0;
@@ -83,83 +115,104 @@ public sealed class SharpOraDataReader : DbDataReader
     // ------------------------------------------------------------------
 
     /// <inheritdoc />
-    public override bool Read() => ReadAsync(async: false, CancellationToken.None).GetAwaiter().GetResult();
+    public override bool Read() =>
+        TryReadBuffered(out bool result) ? result : FetchAndReadAsync(async: false, CancellationToken.None).GetAwaiter().GetResult();
 
     /// <inheritdoc />
-    public override Task<bool> ReadAsync(CancellationToken cancellationToken) => ReadAsync(async: true, cancellationToken).AsTask();
+    public override Task<bool> ReadAsync(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<bool>(cancellationToken);
+        // Task.FromResult does not allocate for booleans
+        return TryReadBuffered(out bool result) ? Task.FromResult(result) : FetchAndReadAsync(async: true, cancellationToken).AsTask();
+    }
 
-    private async ValueTask<bool> ReadAsync(bool async, CancellationToken cancellationToken)
+    /// <summary>Moves to the next row if that needs no round trip; returns false if it does.</summary>
+    private bool TryReadBuffered(out bool result)
     {
         ObjectDisposedException.ThrowIf(_closed, this);
         var cursor = _cursor;
-        if (cursor is null)
-            return false;
-        if (cursor.BufferIndex >= cursor.BufferRowCount)
+        if (cursor is not null && cursor.BufferIndex < cursor.BufferRowCount)
         {
-            if (!cursor.MoreRowsToFetch)
-            {
-                _row = -1;
-                return false;
-            }
-            await FetchAsync(async, cancellationToken).ConfigureAwait(false);
-            if (cursor.BufferIndex >= cursor.BufferRowCount)
-            {
-                _row = -1;
-                return false;
-            }
+            _row = cursor.BufferIndex++;
+            _readAny = true;
+            return result = true;
         }
-        _row = cursor.BufferIndex++;
-        _readAny = true;
-        return true;
+        _row = -1;
+        result = false;
+        return cursor is null || !cursor.MoreRowsToFetch;
+    }
+
+    private async ValueTask<bool> FetchAndReadAsync(bool async, CancellationToken cancellationToken)
+    {
+        await FetchAsync(async, cancellationToken).ConfigureAwait(false);
+        // a batch may be empty only at the end of the cursor
+        return TryReadBuffered(out bool result) && result;
     }
 
     private async ValueTask FetchAsync(bool async, CancellationToken cancellationToken)
     {
         var cursor = _cursor!;
         var session = Session;
-        session.EnterBusy();
+        using var operation = session.BeginOperation(_command, cancellationToken, _command?.CommandTimeout ?? 0);
         try
         {
-            using var registration = cancellationToken.CanBeCanceled
-                ? cancellationToken.Register(static s => ((OracleSession)s!).SendBreak(), session)
-                : default;
-            Message message;
-            // a REF CURSOR with LOB columns needs a define round trip (which also fetches)
+            // A REF CURSOR with LOB columns needs a define round trip first.
+            // The reference implementation relies on it to return rows as well;
+            // if it does not, they are fetched here: no rows must only ever
+            // mean that the server said there are no more.
             if (cursor.Statement.RequiresDefine)
             {
-                var exec = new ExecuteMessage(session, cursor);
-                exec.Preprocess();
-                message = exec;
+                MessageWithData.CheckFetchTypes(cursor.Statement);
+                var execute = new ExecuteMessage(session, cursor);
+                execute.Preprocess();
+                await session.ProcessMessageAsync(execute, async).ConfigureAwait(false);
+                if (cursor.BufferRowCount > 0 || !cursor.MoreRowsToFetch)
+                    return;
             }
-            else
-            {
-                message = new FetchMessage(session, cursor);
-            }
-            try
-            {
-                await session.ProcessMessageAsync(message, async, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (SharpOraException e) when (e.Number == 1013 && cancellationToken.IsCancellationRequested)
-            {
-                throw new OperationCanceledException("The fetch was cancelled.", e, cancellationToken);
-            }
+            await session.ProcessMessageAsync(new FetchMessage(session, cursor), async).ConfigureAwait(false);
+        }
+        catch (SharpOraException e) when (operation.Translate(e) is { } translated)
+        {
+            throw translated;
         }
         finally
         {
-            session.ExitBusy();
+            RefreshBatch();
         }
     }
 
-    /// <summary>Multiple result sets (implicit results) are not supported yet: always false.</summary>
+    /// <summary>
+    /// Moves to the next result set returned by a PL/SQL block with
+    /// <c>DBMS_SQL.RETURN_RESULT</c>. Queries have a single result set.
+    /// </summary>
     public override bool NextResult()
     {
         ObjectDisposedException.ThrowIf(_closed, this);
-        _row = -1;
-        return false;
+        ReleaseCursor();
+        if (_results is null || (_behavior & CommandBehavior.SingleResult) != 0 || _resultIndex + 1 >= _results.Count)
+        {
+            SetCursor(null);
+            return false;
+        }
+        SetCursor(_results[++_resultIndex]);
+        return true;
     }
 
     /// <inheritdoc />
-    public override Task<bool> NextResultAsync(CancellationToken cancellationToken) => Task.FromResult(NextResult());
+    public override Task<bool> NextResultAsync(CancellationToken cancellationToken)
+    {
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<bool>(cancellationToken);
+        try
+        {
+            return Task.FromResult(NextResult()); // never needs a round trip
+        }
+        catch (Exception e)
+        {
+            return Task.FromException<bool>(e);
+        }
+    }
 
     /// <inheritdoc />
     public override IEnumerator GetEnumerator() => new DbEnumerator(this, closeReader: false);
@@ -178,7 +231,7 @@ public sealed class SharpOraDataReader : DbDataReader
     {
         if (_closed)
             return;
-        ReleaseCursor();
+        CloseFromConnection();
         if ((_behavior & CommandBehavior.CloseConnection) != 0)
         {
             if (async)
@@ -188,25 +241,45 @@ public sealed class SharpOraDataReader : DbDataReader
         }
     }
 
-    internal ValueTask CloseFromConnectionAsync(bool async)
-    {
-        _ = async;
-        ReleaseCursor();
-        return default;
-    }
-
-    private void ReleaseCursor()
+    /// <summary>Closes the reader but never the connection.</summary>
+    internal void CloseFromConnection()
     {
         _closed = true;
+        _row = -1;
         if (ReferenceEquals(_connection.OpenReader, this))
             _connection.OpenReader = null;
-        if (_cursor is null || _connection.State != ConnectionState.Open)
+        ReleaseCursor();
+        // result sets that were never reached
+        for (int i = _resultIndex + 1; i < _results?.Count; i++)
+        {
+            _cursor = _results[i];
+            ReleaseCursor();
+        }
+        if (_resultsOwner is not null && _connection.State == ConnectionState.Open)
+            Session.StatementCache.Return(_resultsOwner, Session);
+    }
+
+    /// <summary>Gives back what the current cursor holds: its rows, and its statement or server cursor.</summary>
+    private void ReleaseCursor()
+    {
+        var cursor = _cursor;
+        _cursor = null;
+        _rows = null;
+        if (cursor is null)
+            return;
+        cursor.ReleaseRows();
+        if (_connection.State != ConnectionState.Open)
             return;
         var session = Session;
         if (_ownsStatement)
-            session.StatementCache.Return(_cursor.Statement, session);
-        else if (_isRefCursor)
-            session.AddCursorToClose(_cursor.Statement.CursorId);
+        {
+            session.StatementCache.Return(cursor.Statement, session);
+        }
+        else if (_closesCursor)
+        {
+            session.AddCursorToClose(cursor.Statement.CursorId);
+            cursor.Statement.CursorId = 0; // the server may use the number again
+        }
     }
 
     /// <inheritdoc />
@@ -230,7 +303,7 @@ public sealed class SharpOraDataReader : DbDataReader
 
     private FetchVar Var(int ordinal)
     {
-        var vars = Vars;
+        var vars = _vars;
         if ((uint)ordinal >= (uint)vars.Length)
             throw new IndexOutOfRangeException($"Column ordinal {ordinal} is out of range (the reader has {vars.Length} columns).");
         return vars[ordinal];
@@ -243,7 +316,7 @@ public sealed class SharpOraDataReader : DbDataReader
     public override int GetOrdinal(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
-        var vars = Vars;
+        var vars = _vars;
         for (int i = 0; i < vars.Length; i++)
         {
             if (string.Equals(vars[i].Described.Name, name, StringComparison.Ordinal))
@@ -284,7 +357,7 @@ public sealed class SharpOraDataReader : DbDataReader
         table.Columns.Add(SchemaTableColumn.BaseSchemaName, typeof(string));
         table.Columns.Add(SchemaTableColumn.BaseTableName, typeof(string));
         table.Columns.Add("DataTypeName", typeof(string));
-        var vars = Vars;
+        var vars = _vars;
         for (int i = 0; i < vars.Length; i++)
         {
             var m = vars[i].Described;
@@ -313,122 +386,127 @@ public sealed class SharpOraDataReader : DbDataReader
     // values
     // ------------------------------------------------------------------
 
-    private RowBuffer Rows
+    /// <summary>
+    /// The wire value of a column of the current row (empty when the value is
+    /// kept as an object). Throws when it is NULL.
+    /// </summary>
+    private ReadOnlySpan<byte> Raw(int ordinal, out byte oraType)
     {
-        get
+        var vars = _vars;
+        if (_row >= 0 && (uint)ordinal < (uint)vars.Length && _rows!.TryGetBytes(_row, ordinal, out var value))
         {
-            ObjectDisposedException.ThrowIf(_closed, this);
-            if (_row < 0)
-                throw new InvalidOperationException("No current row: call Read() first.");
-            return _cursor!.Rows;
+            oraType = vars[ordinal].Fetch.OraType;
+            return value;
         }
+        _ = CurrentRow(ordinal);
+        throw new InvalidCastException($"Column {ordinal} ('{GetName(ordinal)}') is NULL; check IsDBNull first.");
     }
 
-    private ColumnMetadata Fetch(int ordinal) => Var(ordinal).Fetch;
+    /// <summary>The rows, after checking that there is a current one and that the column exists.</summary>
+    private RowBuffer CurrentRow(int ordinal)
+    {
+        if (_row >= 0 && (uint)ordinal < (uint)_vars.Length)
+            return _rows!;
+        ObjectDisposedException.ThrowIf(_closed, this);
+        _ = Var(ordinal);
+        throw new InvalidOperationException("No current row: call Read() first.");
+    }
+
+    private string DecodeText(int ordinal, ReadOnlySpan<byte> raw) => ValueDecoder.DecodeString(_vars[ordinal].Fetch, raw, Session);
 
     /// <inheritdoc />
-    public override bool IsDBNull(int ordinal)
-    {
-        _ = Var(ordinal);
-        return Rows.IsNull(_row, ordinal);
-    }
-
-    private ReadOnlySpan<byte> Raw(int ordinal)
-    {
-        var rows = Rows;
-        _ = Var(ordinal);
-        if (rows.IsNull(_row, ordinal))
-            throw new InvalidCastException($"Column {ordinal} ('{GetName(ordinal)}') is NULL; check IsDBNull first.");
-        return rows.GetBytes(_row, ordinal);
-    }
-
-    private object? ObjectCell(int ordinal)
-    {
-        var rows = Rows;
-        if (!rows.IsObject(_row, ordinal))
-            return null;
-        var value = rows.GetObject(_row, ordinal);
-        return value is PrefetchedLob lob ? MaterializeLob(ordinal, lob) : value;
-    }
+    public override bool IsDBNull(int ordinal) => CurrentRow(ordinal).IsNull(_row, ordinal);
 
     /// <summary>
-    /// Returns the full value of a LOB cell (string or byte[]), reading the part
-    /// beyond the prefetched data from the server if needed, and caches it.
+    /// The value of a cell that is not plain bytes, or null if it is. LOBs are
+    /// returned whole (string or byte[]): the part beyond the prefetched data is
+    /// read from the server the first time.
     /// </summary>
-    private object MaterializeLob(int ordinal, PrefetchedLob lob)
+    private object? ObjectCell(int ordinal)
     {
-        var session = Session;
-        object value;
-        if (LobOperations.IsComplete(lob, session))
+        switch (CurrentRow(ordinal).GetObject(_row, ordinal))
         {
-            value = lob.Locator.OraType == OraType.Blob ? lob.Data : LobOperations.DecodePrefetched(lob, session);
+            case null:
+                return null;
+            case PrefetchedLob or LobLocator:
+                return ReadLobAsync(ordinal, async: false, CancellationToken.None).GetAwaiter().GetResult();
+            case UnsupportedValue value:
+                throw new NotSupportedException($"Column {ordinal} ('{GetName(ordinal)}'): values of type {value.Metadata.DataTypeName} are not supported.");
+            case var value:
+                return value;
         }
-        else
+    }
+
+    /// <summary>Reads a LOB cell completely and keeps the value in place of the LOB.</summary>
+    private async ValueTask<object> ReadLobAsync(int ordinal, bool async, CancellationToken cancellationToken)
+    {
+        var rows = _rows!;
+        int row = _row;
+        var session = Session;
+        var cell = rows.GetObject(row, ordinal)!;
+        object? value = cell is PrefetchedLob prefetched ? LobOperations.GetPrefetchedValue(prefetched, session) : null;
+        if (value is null)
         {
-            session.EnterBusy();
+            using var operation = session.BeginOperation(_command, cancellationToken, _command?.CommandTimeout ?? 0);
             try
             {
-                value = LobOperations.GetFullValueAsync(session, lob, async: false, CancellationToken.None).GetAwaiter().GetResult();
+                value = cell is PrefetchedLob lob
+                    ? await LobOperations.GetFullValueAsync(session, lob, async).ConfigureAwait(false)
+                    : await LobOperations.ReadAllAsync(session, (LobLocator)cell, async).ConfigureAwait(false);
             }
-            finally
+            catch (SharpOraException e) when (operation.Translate(e) is { } translated)
             {
-                session.ExitBusy();
+                throw translated;
             }
         }
-        _cursor!.Rows.SetObject(_row, ordinal, value);
+        rows.ReplaceObject(row, ordinal, value);
         return value;
     }
 
-    private async ValueTask MaterializeLobAsync(int ordinal, CancellationToken cancellationToken)
-    {
-        var rows = Rows;
-        if (!rows.IsObject(_row, ordinal) || rows.GetObject(_row, ordinal) is not PrefetchedLob lob)
-            return;
-        var session = Session;
-        if (LobOperations.IsComplete(lob, session))
-        {
-            MaterializeLob(ordinal, lob);
-            return;
-        }
-        session.EnterBusy();
-        object value;
-        try
-        {
-            value = await LobOperations.GetFullValueAsync(session, lob, async: true, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            session.ExitBusy();
-        }
-        rows.SetObject(_row, ordinal, value);
-    }
+    private bool IsUnreadLob(int ordinal) =>
+        CurrentRow(ordinal).GetObject(_row, ordinal) is PrefetchedLob or LobLocator;
 
     /// <summary>Reads the value asynchronously: LOBs larger than the prefetched part are read with asynchronous I/O.</summary>
-    public override async Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken)
+    public override Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken)
     {
-        if (!IsDBNull(ordinal))
-            await MaterializeLobAsync(ordinal, cancellationToken).ConfigureAwait(false);
-        return GetFieldValue<T>(ordinal);
+        if (cancellationToken.IsCancellationRequested)
+            return Task.FromCanceled<T>(cancellationToken);
+        try
+        {
+            return IsUnreadLob(ordinal) ? ReadLobThenGetAsync() : Task.FromResult(GetFieldValue<T>(ordinal));
+        }
+        catch (Exception e)
+        {
+            return Task.FromException<T>(e);
+        }
+
+        async Task<T> ReadLobThenGetAsync()
+        {
+            await ReadLobAsync(ordinal, async: true, cancellationToken).ConfigureAwait(false);
+            return GetFieldValue<T>(ordinal);
+        }
+    }
+
+    /// <summary>Like <see cref="GetValue"/>, but a LOB can be read asynchronously.</summary>
+    internal async ValueTask<object> GetValueAsync(int ordinal, bool async, CancellationToken cancellationToken)
+    {
+        if (async && IsUnreadLob(ordinal))
+            await ReadLobAsync(ordinal, async, cancellationToken).ConfigureAwait(false);
+        return GetValue(ordinal);
     }
 
     /// <inheritdoc />
     public override object GetValue(int ordinal)
     {
-        var rows = Rows;
-        var m = Fetch(ordinal);
+        var rows = CurrentRow(ordinal);
         if (rows.IsNull(_row, ordinal))
             return DBNull.Value;
-        if (rows.IsObject(_row, ordinal))
+        return ObjectCell(ordinal) switch
         {
-            return ObjectCell(ordinal) switch
-            {
-                CursorState child => new SharpOraDataReader(_connection, _command, child, CommandBehavior.Default, ownsStatement: false, recordsAffected: -1),
-                LobLocator lob => LobOperations.ReadAllAsync(Session, lob, async: false, CancellationToken.None).GetAwaiter().GetResult(),
-                { } other => other,
-                null => DBNull.Value,
-            };
-        }
-        return ValueDecoder.Decode(m, rows.GetBytes(_row, ordinal), Session);
+            null => ValueDecoder.Decode(_vars[ordinal].Fetch, Raw(ordinal, out _), Session),
+            CursorState child => new SharpOraDataReader(_connection, _command, child, CommandBehavior.Default, ownsStatement: false),
+            var value => value,
+        };
     }
 
     /// <inheritdoc />
@@ -444,31 +522,28 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override string GetString(int ordinal)
     {
-        var m = Fetch(ordinal);
-        if (ObjectCell(ordinal) is string s)
-            return s;
-        if (m.OraType is OraType.Clob)
-            throw new InvalidCastException($"Column {ordinal} ('{GetName(ordinal)}') is NULL; check IsDBNull first.");
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        switch (oraType)
         {
-            OraType.Varchar or OraType.Char or OraType.Long => ValueDecoder.DecodeString(m, raw, Session),
-            OraType.Number or OraType.BinaryInteger => OracleNumberCodec.DecodeToString(raw, out _),
-            _ => Convert.ToString(GetValue(ordinal), CultureInfo.InvariantCulture) ?? string.Empty,
-        };
+            case OraType.Varchar or OraType.Char or OraType.Long:
+                return DecodeText(ordinal, raw);
+            case OraType.Number or OraType.BinaryInteger:
+                return OracleNumberCodec.DecodeToString(raw, out _);
+            default:
+                return ObjectCell(ordinal) as string ?? Convert.ToString(GetValue(ordinal), CultureInfo.InvariantCulture) ?? string.Empty;
+        }
     }
 
     /// <inheritdoc />
     public override decimal GetDecimal(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.Number or OraType.BinaryInteger => OracleNumberCodec.DecodeDecimal(raw),
             OraType.BinaryDouble => checked((decimal)OracleDateCodec.DecodeBinaryDouble(raw)),
             OraType.BinaryFloat => checked((decimal)OracleDateCodec.DecodeBinaryFloat(raw)),
-            OraType.Varchar or OraType.Char => decimal.Parse(ValueDecoder.DecodeString(m, raw, Session), NumberStyles.Number, CultureInfo.InvariantCulture),
+            OraType.Varchar or OraType.Char => decimal.Parse(DecodeText(ordinal, raw), NumberStyles.Number, CultureInfo.InvariantCulture),
             _ => throw InvalidCast(ordinal, typeof(decimal)),
         };
     }
@@ -476,9 +551,8 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override double GetDouble(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.Number or OraType.BinaryInteger => OracleNumberCodec.DecodeDouble(raw),
             OraType.BinaryDouble => OracleDateCodec.DecodeBinaryDouble(raw),
@@ -490,9 +564,8 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override float GetFloat(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.BinaryFloat => OracleDateCodec.DecodeBinaryFloat(raw),
             OraType.Number or OraType.BinaryInteger => (float)OracleNumberCodec.DecodeDouble(raw),
@@ -504,14 +577,13 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override long GetInt64(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.Number or OraType.BinaryInteger => OracleNumberCodec.DecodeInt64(raw),
             OraType.BinaryDouble => ToInt64Exact(OracleDateCodec.DecodeBinaryDouble(raw)),
             OraType.BinaryFloat => ToInt64Exact(OracleDateCodec.DecodeBinaryFloat(raw)),
-            OraType.Varchar or OraType.Char => long.Parse(ValueDecoder.DecodeString(m, raw, Session), NumberStyles.Integer, CultureInfo.InvariantCulture),
+            OraType.Varchar or OraType.Char => long.Parse(DecodeText(ordinal, raw), NumberStyles.Integer, CultureInfo.InvariantCulture),
             _ => throw InvalidCast(ordinal, typeof(long)),
         };
     }
@@ -553,13 +625,12 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override bool GetBoolean(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.Boolean => raw.Length > 0 && raw[0] == 1,
             OraType.Number or OraType.BinaryInteger => OracleNumberCodec.DecodeDecimal(raw) != 0,
-            OraType.Varchar or OraType.Char => ValueDecoder.DecodeString(m, raw, Session).Trim() is "1" or "Y" or "y" or "T" or "t" or "TRUE" or "true" or "True",
+            OraType.Varchar or OraType.Char => DecodeText(ordinal, raw).Trim() is "1" or "Y" or "y" or "T" or "t" or "TRUE" or "true" or "True",
             _ => throw InvalidCast(ordinal, typeof(bool)),
         };
     }
@@ -567,9 +638,8 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override DateTime GetDateTime(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.Date or OraType.Timestamp => OracleDateCodec.DecodeDateTime(raw),
             OraType.TimestampTz or OraType.TimestampLtz => OracleDateCodec.DecodeDateTimeOffset(raw, Session.SessionTimeZoneOffset).DateTime,
@@ -580,9 +650,8 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <summary>Gets a TIMESTAMP WITH (LOCAL) TIME ZONE value (DATE/TIMESTAMP values get the session offset).</summary>
     public DateTimeOffset GetDateTimeOffset(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.TimestampTz or OraType.TimestampLtz => OracleDateCodec.DecodeDateTimeOffset(raw, Session.SessionTimeZoneOffset),
             OraType.Date or OraType.Timestamp => new DateTimeOffset(OracleDateCodec.DecodeDateTime(raw), Session.SessionTimeZoneOffset),
@@ -593,21 +662,18 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <summary>Gets an INTERVAL DAY TO SECOND value.</summary>
     public TimeSpan GetTimeSpan(int ordinal)
     {
-        var m = Fetch(ordinal);
-        if (m.OraType != OraType.IntervalDs)
-            throw InvalidCast(ordinal, typeof(TimeSpan));
-        return OracleDateCodec.DecodeIntervalDS(Raw(ordinal));
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType == OraType.IntervalDs ? OracleDateCodec.DecodeIntervalDS(raw) : throw InvalidCast(ordinal, typeof(TimeSpan));
     }
 
     /// <inheritdoc />
     public override Guid GetGuid(int ordinal)
     {
-        var m = Fetch(ordinal);
-        var raw = Raw(ordinal);
-        return m.OraType switch
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
         {
             OraType.Raw or OraType.LongRaw when raw.Length == 16 => new Guid(raw),
-            OraType.Varchar or OraType.Char => Guid.Parse(ValueDecoder.DecodeString(m, raw, Session)),
+            OraType.Varchar or OraType.Char => Guid.Parse(DecodeText(ordinal, raw)),
             _ => throw InvalidCast(ordinal, typeof(Guid)),
         };
     }
@@ -624,10 +690,7 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override long GetBytes(int ordinal, long dataOffset, byte[]? buffer, int bufferOffset, int length)
     {
-        var m = Fetch(ordinal);
-        if (m.OraType is not (OraType.Raw or OraType.LongRaw or OraType.Blob))
-            throw InvalidCast(ordinal, typeof(byte[]));
-        var raw = BinaryValue(ordinal);
+        var raw = BinaryValue(ordinal, typeof(byte[]));
         if (buffer is null)
             return raw.Length;
         if (dataOffset >= raw.Length)
@@ -651,19 +714,18 @@ public sealed class SharpOraDataReader : DbDataReader
     }
 
     /// <summary>Returns a read-only stream over a RAW, LONG RAW or BLOB value.</summary>
-    public override Stream GetStream(int ordinal)
-    {
-        var m = Fetch(ordinal);
-        if (m.OraType is not (OraType.Raw or OraType.LongRaw or OraType.Blob))
-            throw InvalidCast(ordinal, typeof(Stream));
-        return new MemoryStream(BinaryValue(ordinal).ToArray(), writable: false);
-    }
+    public override Stream GetStream(int ordinal) =>
+        new MemoryStream(BinaryValue(ordinal, typeof(Stream)).ToArray(), writable: false);
 
-    private ReadOnlySpan<byte> BinaryValue(int ordinal)
+    private ReadOnlySpan<byte> BinaryValue(int ordinal, Type target)
     {
-        if (ObjectCell(ordinal) is byte[] lobBytes)
-            return lobBytes;
-        return Raw(ordinal);
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType switch
+        {
+            OraType.Raw or OraType.LongRaw => raw,
+            OraType.Blob or OraType.Bfile => (byte[])ObjectCell(ordinal)!,
+            _ => throw InvalidCast(ordinal, target),
+        };
     }
 
     /// <summary>Returns a reader over a character value (VARCHAR2, CHAR, LONG, CLOB, NCLOB).</summary>
@@ -679,6 +741,23 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <inheritdoc />
     public override T GetFieldValue<T>(int ordinal)
     {
+        // value types: resolved at compile time for each T, and never boxed
+        if (typeof(T) == typeof(int)) return As<T, int>(GetInt32(ordinal));
+        if (typeof(T) == typeof(long)) return As<T, long>(GetInt64(ordinal));
+        if (typeof(T) == typeof(decimal)) return As<T, decimal>(GetDecimal(ordinal));
+        if (typeof(T) == typeof(double)) return As<T, double>(GetDouble(ordinal));
+        if (typeof(T) == typeof(DateTime)) return As<T, DateTime>(GetDateTime(ordinal));
+        if (typeof(T) == typeof(bool)) return As<T, bool>(GetBoolean(ordinal));
+        if (typeof(T) == typeof(short)) return As<T, short>(GetInt16(ordinal));
+        if (typeof(T) == typeof(byte)) return As<T, byte>(GetByte(ordinal));
+        if (typeof(T) == typeof(float)) return As<T, float>(GetFloat(ordinal));
+        if (typeof(T) == typeof(DateTimeOffset)) return As<T, DateTimeOffset>(GetDateTimeOffset(ordinal));
+        if (typeof(T) == typeof(DateOnly)) return As<T, DateOnly>(DateOnly.FromDateTime(GetDateTime(ordinal)));
+        if (typeof(T) == typeof(TimeSpan)) return As<T, TimeSpan>(GetTimeSpan(ordinal));
+        if (typeof(T) == typeof(Guid)) return As<T, Guid>(GetGuid(ordinal));
+        if (typeof(T) == typeof(char)) return As<T, char>(GetChar(ordinal));
+        if (typeof(T) == typeof(BigInteger)) return As<T, BigInteger>(GetBigInteger(ordinal));
+
         if (IsDBNull(ordinal))
         {
             if (typeof(T) == typeof(object) || typeof(T) == typeof(DBNull))
@@ -687,30 +766,41 @@ public sealed class SharpOraDataReader : DbDataReader
                 return default!; // reference type or Nullable<T>
             throw new InvalidCastException($"Column {ordinal} ('{GetName(ordinal)}') is NULL and cannot be returned as {typeof(T).Name}.");
         }
-        var t = Nullable.GetUnderlyingType(typeof(T)) ?? typeof(T);
+        if (typeof(T) == typeof(int?)) return As<T, int?>(GetInt32(ordinal));
+        if (typeof(T) == typeof(long?)) return As<T, long?>(GetInt64(ordinal));
+        if (typeof(T) == typeof(decimal?)) return As<T, decimal?>(GetDecimal(ordinal));
+        if (typeof(T) == typeof(double?)) return As<T, double?>(GetDouble(ordinal));
+        if (typeof(T) == typeof(DateTime?)) return As<T, DateTime?>(GetDateTime(ordinal));
+        if (typeof(T) == typeof(bool?)) return As<T, bool?>(GetBoolean(ordinal));
+        if (typeof(T) == typeof(short?)) return As<T, short?>(GetInt16(ordinal));
+        if (typeof(T) == typeof(byte?)) return As<T, byte?>(GetByte(ordinal));
+        if (typeof(T) == typeof(float?)) return As<T, float?>(GetFloat(ordinal));
+        if (typeof(T) == typeof(DateTimeOffset?)) return As<T, DateTimeOffset?>(GetDateTimeOffset(ordinal));
+        if (typeof(T) == typeof(DateOnly?)) return As<T, DateOnly?>(DateOnly.FromDateTime(GetDateTime(ordinal)));
+        if (typeof(T) == typeof(TimeSpan?)) return As<T, TimeSpan?>(GetTimeSpan(ordinal));
+        if (typeof(T) == typeof(Guid?)) return As<T, Guid?>(GetGuid(ordinal));
+        if (typeof(T) == typeof(char?)) return As<T, char?>(GetChar(ordinal));
+        if (typeof(T) == typeof(BigInteger?)) return As<T, BigInteger?>(GetBigInteger(ordinal));
+
         object value;
-        if (t == typeof(decimal)) value = GetDecimal(ordinal);
-        else if (t == typeof(int)) value = GetInt32(ordinal);
-        else if (t == typeof(long)) value = GetInt64(ordinal);
-        else if (t == typeof(short)) value = GetInt16(ordinal);
-        else if (t == typeof(byte)) value = GetByte(ordinal);
-        else if (t == typeof(double)) value = GetDouble(ordinal);
-        else if (t == typeof(float)) value = GetFloat(ordinal);
-        else if (t == typeof(bool)) value = GetBoolean(ordinal);
-        else if (t == typeof(string)) value = GetString(ordinal);
-        else if (t == typeof(DateTime)) value = GetDateTime(ordinal);
-        else if (t == typeof(DateOnly)) value = DateOnly.FromDateTime(GetDateTime(ordinal));
-        else if (t == typeof(DateTimeOffset)) value = GetDateTimeOffset(ordinal);
-        else if (t == typeof(TimeSpan)) value = GetTimeSpan(ordinal);
-        else if (t == typeof(Guid)) value = GetGuid(ordinal);
-        else if (t == typeof(char)) value = GetChar(ordinal);
-        else if (t == typeof(byte[])) value = Fetch(ordinal).OraType is OraType.Raw or OraType.LongRaw or OraType.Blob ? BinaryValue(ordinal).ToArray() : throw InvalidCast(ordinal, t);
-        else if (t == typeof(BigInteger)) value = Fetch(ordinal).OraType is OraType.Number or OraType.BinaryInteger ? OracleNumberCodec.DecodeBigInteger(Raw(ordinal)) : throw InvalidCast(ordinal, t);
-        else if (t == typeof(Stream)) value = GetStream(ordinal);
-        else if (t == typeof(TextReader)) value = GetTextReader(ordinal);
-        else if (t == typeof(SharpOraDataReader) || t == typeof(DbDataReader)) value = GetDataReader(ordinal);
+        if (typeof(T) == typeof(string)) value = GetString(ordinal);
+        else if (typeof(T) == typeof(byte[])) value = BinaryValue(ordinal, typeof(T)).ToArray();
+        else if (typeof(T) == typeof(Stream)) value = GetStream(ordinal);
+        else if (typeof(T) == typeof(TextReader)) value = GetTextReader(ordinal);
+        else if (typeof(T) == typeof(SharpOraDataReader) || typeof(T) == typeof(DbDataReader)) value = GetDataReader(ordinal);
         else value = GetValue(ordinal);
         return (T)value;
+    }
+
+    /// <summary>Reinterprets a value as T, which the caller has checked to be the same type.</summary>
+    private static T As<T, TValue>(TValue value) => Unsafe.As<TValue, T>(ref value);
+
+    private BigInteger GetBigInteger(int ordinal)
+    {
+        var raw = Raw(ordinal, out byte oraType);
+        return oraType is OraType.Number or OraType.BinaryInteger
+            ? OracleNumberCodec.DecodeBigInteger(raw)
+            : throw InvalidCast(ordinal, typeof(BigInteger));
     }
 
     private InvalidCastException InvalidCast(int ordinal, Type target) =>

@@ -4,10 +4,14 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/SharpOra.Tests/SharpOra.Tests.csproj" />
+    <Project Path="tests/SharpOra.FakeServer/SharpOra.FakeServer.csproj" />
     <Project Path="tests/SharpOra.IntegrationTests/SharpOra.IntegrationTests.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/SharpOra.Sample/SharpOra.Sample.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/SharpOra.Benchmarks/SharpOra.Benchmarks.csproj" />
   </Folder>
   <Folder Name="/Solution Items/">
     <File Path=".editorconfig" />

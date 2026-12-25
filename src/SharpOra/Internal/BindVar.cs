@@ -24,7 +24,18 @@ internal sealed class LobLocator
 /// <see cref="CharsetId"/> is 0 when the data is in the client character set
 /// (CLOB) or the national character set (NCLOB).
 /// </summary>
-internal sealed record PrefetchedLob(LobLocator Locator, byte[] Data, ushort CharsetId);
+internal sealed class PrefetchedLob(LobLocator locator, byte[] data, ushort charsetId)
+{
+    public LobLocator Locator { get; } = locator;
+    public byte[] Data { get; } = data;
+    public ushort CharsetId { get; } = charsetId;
+
+    /// <summary>The prefetched characters of a CLOB, once decoded.</summary>
+    public string? Text { get; set; }
+}
+
+/// <summary>A value that is not NULL but of a type the driver cannot decode.</summary>
+internal sealed record UnsupportedValue(ColumnMetadata Metadata);
 
 /// <summary>
 /// A bound variable: the metadata sent to the server, the input value and,
@@ -45,6 +56,9 @@ internal sealed class BindVar
     /// TimeSpan, bool, LobLocator) or null.
     /// </summary>
     public object? Value { get; set; }
+
+    /// <summary>Array binding: the input values, one per iteration (<see cref="Value"/> is not used).</summary>
+    public object?[]? Values { get; set; }
 
     public bool IsInput { get; set; } = true;
     public bool IsOutput { get; set; }

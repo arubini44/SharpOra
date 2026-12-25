@@ -11,6 +11,7 @@ namespace SharpOra;
 public sealed class SharpOraParameter : DbParameter
 {
     private string _parameterName = string.Empty;
+    private string? _normalizedName;
     private object? _value;
     private SharpOraDbType? _oraDbType;
     private DbType? _dbType;
@@ -60,13 +61,17 @@ public sealed class SharpOraParameter : DbParameter
     public override string ParameterName
     {
         get => _parameterName;
-        set => _parameterName = value ?? string.Empty;
+        set
+        {
+            _parameterName = value ?? string.Empty;
+            _normalizedName = null;
+        }
     }
 
     /// <summary>The Oracle type of the parameter. When not set it is inferred from <see cref="DbType"/> or from the value.</summary>
     public SharpOraDbType SharpOraDbType
     {
-        get => _oraDbType ?? InferOraDbType(_dbType, _value);
+        get => _oraDbType ?? (_value is Array array and not (byte[] or char[]) ? InferArrayType(_dbType, array) : InferOraDbType(_dbType, _value));
         set
         {
             _oraDbType = value;
@@ -133,17 +138,16 @@ public sealed class SharpOraParameter : DbParameter
     internal bool IsOutputDirection => Direction is ParameterDirection.Output or ParameterDirection.InputOutput or ParameterDirection.ReturnValue;
 
     /// <summary>The bind name this parameter matches (normalized like python-oracledb).</summary>
-    internal string NormalizedName
+    internal string NormalizedName => _normalizedName ??= Normalize(_parameterName);
+
+    private static string Normalize(string name)
     {
-        get
-        {
-            var name = _parameterName.Trim();
-            if (name.StartsWith(':'))
-                name = name[1..];
-            if (name.Length >= 2 && name[0] == '"' && name[^1] == '"')
-                return name[1..^1];
-            return name.ToUpperInvariant();
-        }
+        name = name.Trim();
+        if (name.StartsWith(':'))
+            name = name[1..];
+        if (name.Length >= 2 && name[0] == '"' && name[^1] == '"')
+            return name[1..^1];
+        return name.ToUpperInvariant();
     }
 
     private static SharpOraDbType InferOraDbType(DbType? dbType, object? value)
@@ -220,136 +224,197 @@ public sealed class SharpOraParameter : DbParameter
     /// Creates the bind variable: picks the wire type, converts the value and
     /// computes the buffer sizes (like python-oracledb's OracleMetadata.from_value).
     /// </summary>
-    internal BindVar CreateBindVar(bool isPlsql)
+    /// <param name="isPlsql">The statement is a PL/SQL block.</param>
+    /// <param name="session">The session the value is for.</param>
+    /// <param name="arrayBindCount">Number of values in an array bind, 0 for a single value.</param>
+    internal BindVar CreateBindVar(bool isPlsql, OracleSession session, int arrayBindCount = 0)
     {
         var oraDbType = SharpOraDbType;
-        object? raw = _value is DBNull ? null : _value;
-        object? value = IsInputDirection ? raw : null;
-        var m = new ColumnMetadata();
-        switch (oraDbType)
+        var m = CreateMetadata(oraDbType);
+        var v = new BindVar(m) { IsInput = IsInputDirection, IsOutput = IsOutputDirection };
+        int maxBytes = 0, maxChars = 0;
+        if (arrayBindCount > 0)
         {
-            case SharpOraDbType.Varchar2:
-            case SharpOraDbType.NVarchar2:
-            case SharpOraDbType.Char:
-            case SharpOraDbType.NChar:
-            case SharpOraDbType.Long:
-            case SharpOraDbType.RowId:
+            v.Values = ConvertArray(oraDbType, m, session, arrayBindCount, ref maxBytes);
+        }
+        else if (IsInputDirection && _value is not (null or DBNull) && m.OraType != OraType.Cursor)
+        {
+            if (_value is Array and not (byte[] or char[]))
+                throw new NotSupportedException($"The value of parameter '{_parameterName}' is an array; set SharpOraCommand.ArrayBindCount to execute the statement once per element.");
+            v.Value = ConvertValue(oraDbType, m, _value, session, ref maxBytes);
+            maxChars = (v.Value as string)?.Length ?? maxBytes;
+        }
+
+        if (m.OraType is OraType.Varchar or OraType.Char or OraType.Long or OraType.Raw or OraType.LongRaw)
+        {
+            if (isPlsql && maxBytes > 32767 && m.OraType is not (OraType.Long or OraType.LongRaw))
             {
-                m.OraType = oraDbType switch
-                {
-                    SharpOraDbType.Char or SharpOraDbType.NChar => OraType.Char,
-                    SharpOraDbType.Long => OraType.Long,
-                    _ => OraType.Varchar,
-                };
-                m.CsForm = oraDbType is SharpOraDbType.NVarchar2 or SharpOraDbType.NChar ? CsForm.NChar : CsForm.Implicit;
-                string? s = value is null ? null : ConvertToString(value);
-                value = s;
-                int byteLength = s is null ? 0 : (m.CsForm == CsForm.NChar ? s.Length * 2 : System.Text.Encoding.UTF8.GetByteCount(s));
-                if (isPlsql && byteLength > 32767 && m.OraType != OraType.Long)
-                {
-                    // PL/SQL strings are limited to 32767 bytes: bind a temporary CLOB
-                    m.OraType = OraType.Clob;
-                    break;
-                }
-                int size = IsOutputDirection ? Math.Max(Size > 0 ? Size : 4000, s?.Length ?? 0) : Math.Max(1, byteLength);
-                m.MaxSize = (uint)size;
-                break;
+                // PL/SQL strings are limited to 32767 bytes: bind a temporary LOB
+                m.OraType = m.OraType == OraType.Raw ? OraType.Blob : OraType.Clob;
             }
-            case SharpOraDbType.Decimal:
-            case SharpOraDbType.Int16:
-            case SharpOraDbType.Int32:
-            case SharpOraDbType.Int64:
-            case SharpOraDbType.Byte:
-            case SharpOraDbType.Double:
-            case SharpOraDbType.Single:
-                m.OraType = OraType.Number;
-                value = value is null ? null : ConvertToNumber(value);
-                break;
-            case SharpOraDbType.BinaryDouble:
-                m.OraType = OraType.BinaryDouble;
-                value = value is null ? null : Convert.ToDouble(value, System.Globalization.CultureInfo.InvariantCulture);
-                break;
-            case SharpOraDbType.BinaryFloat:
-                m.OraType = OraType.BinaryFloat;
-                value = value is null ? null : Convert.ToSingle(value, System.Globalization.CultureInfo.InvariantCulture);
-                break;
-            case SharpOraDbType.Date:
-                m.OraType = OraType.Date;
-                value = value is null ? null : ConvertToDateTime(value);
-                break;
-            case SharpOraDbType.TimeStamp:
-                m.OraType = OraType.Timestamp;
-                value = value is null ? null : ConvertToDateTime(value);
-                break;
-            case SharpOraDbType.TimeStampTZ:
-                m.OraType = OraType.TimestampTz;
-                value = value is null ? null : ConvertToDateTimeOffset(value);
-                break;
-            case SharpOraDbType.TimeStampLTZ:
-                m.OraType = OraType.TimestampLtz;
-                value = value switch
+            else
+            {
+                m.MaxSize = (uint)(IsOutputDirection ? Math.Max(Size > 0 ? Size : 4000, maxChars) : RoundUpSize(maxBytes, m.OraType));
+            }
+        }
+        OraTypeInfo.FinalizeSizes(m);
+        if (!IsOutputDirection && m.MaxSize > maxBytes && maxBytes > 0 && session.Caps.IsLong(m.OraType, m.BufferSize))
+        {
+            // rounding must not turn a value into a LONG: that has more
+            // restrictions (some database character sets count more bytes)
+            m.MaxSize = (uint)maxBytes;
+            OraTypeInfo.FinalizeSizes(m);
+        }
+        return v;
+    }
+
+    /// <summary>
+    /// Rounds up the declared size of an input value, so that values of
+    /// different lengths can use the same cursor without binding again. The
+    /// steps give buffers of 32, 128, 2000 and 4000 bytes, the sizes to which
+    /// the server itself rounds binds to decide whether a cursor can be shared.
+    /// </summary>
+    private static int RoundUpSize(int size, byte oraType)
+    {
+        // the buffer of a character bind is four times its size (see FinalizeSizes)
+        ReadOnlySpan<int> steps = oraType is OraType.Raw or OraType.LongRaw ? [32, 128, 2000] : [8, 32, 500, 1000];
+        foreach (int step in steps)
+        {
+            if (size <= step)
+                return step;
+        }
+        return size;
+    }
+
+    private static ColumnMetadata CreateMetadata(SharpOraDbType oraDbType)
+    {
+        byte oraType = oraDbType switch
+        {
+            SharpOraDbType.Varchar2 or SharpOraDbType.NVarchar2 or SharpOraDbType.RowId => OraType.Varchar,
+            SharpOraDbType.Char or SharpOraDbType.NChar => OraType.Char,
+            SharpOraDbType.Long => OraType.Long,
+            SharpOraDbType.Decimal or SharpOraDbType.Int16 or SharpOraDbType.Int32 or SharpOraDbType.Int64
+                or SharpOraDbType.Byte or SharpOraDbType.Double or SharpOraDbType.Single => OraType.Number,
+            SharpOraDbType.BinaryDouble => OraType.BinaryDouble,
+            SharpOraDbType.BinaryFloat => OraType.BinaryFloat,
+            SharpOraDbType.Date => OraType.Date,
+            SharpOraDbType.TimeStamp => OraType.Timestamp,
+            SharpOraDbType.TimeStampTZ => OraType.TimestampTz,
+            SharpOraDbType.TimeStampLTZ => OraType.TimestampLtz,
+            SharpOraDbType.IntervalDS => OraType.IntervalDs,
+            SharpOraDbType.Raw => OraType.Raw,
+            SharpOraDbType.LongRaw => OraType.LongRaw,
+            SharpOraDbType.Clob or SharpOraDbType.NClob => OraType.Clob,
+            SharpOraDbType.Blob => OraType.Blob,
+            SharpOraDbType.RefCursor => OraType.Cursor,
+            SharpOraDbType.Boolean => OraType.Boolean,
+            _ => throw new NotSupportedException($"Oracle type {oraDbType} is not supported for binding."),
+        };
+        byte csForm = oraDbType switch
+        {
+            SharpOraDbType.NVarchar2 or SharpOraDbType.NChar or SharpOraDbType.NClob => CsForm.NChar,
+            SharpOraDbType.Varchar2 or SharpOraDbType.RowId or SharpOraDbType.Char or SharpOraDbType.Long or SharpOraDbType.Clob => CsForm.Implicit,
+            _ => CsForm.None,
+        };
+        return new ColumnMetadata { OraType = oraType, CsForm = csForm };
+    }
+
+    /// <summary>
+    /// Converts a value to the CLR type that the encoder expects for the wire
+    /// type, and keeps track of the size of the longest text or binary value.
+    /// </summary>
+    private static object ConvertValue(SharpOraDbType oraDbType, ColumnMetadata m, object value, OracleSession session, ref int maxBytes)
+    {
+        var culture = System.Globalization.CultureInfo.InvariantCulture;
+        switch (m.OraType)
+        {
+            case OraType.Varchar:
+            case OraType.Char:
+            case OraType.Long:
+            {
+                string s = ConvertToString(value);
+                maxBytes = Math.Max(maxBytes, m.CsForm == CsForm.NChar ? s.Length * 2 : System.Text.Encoding.UTF8.GetByteCount(s));
+                return s;
+            }
+            case OraType.Raw:
+            case OraType.LongRaw:
+            {
+                byte[] bytes = ConvertToBytes(value);
+                maxBytes = Math.Max(maxBytes, bytes.Length);
+                return bytes;
+            }
+            case OraType.Clob:
+                return ConvertToString(value);
+            case OraType.Blob:
+                return ConvertToBytes(value);
+            case OraType.Number:
+                return ConvertToNumber(value);
+            case OraType.BinaryDouble:
+                return Convert.ToDouble(value, culture);
+            case OraType.BinaryFloat:
+                return Convert.ToSingle(value, culture);
+            case OraType.Date:
+            case OraType.Timestamp:
+                return ConvertToDateTime(value);
+            case OraType.TimestampTz:
+                return ConvertToDateTimeOffset(value);
+            case OraType.TimestampLtz:
+                // The server reads the value in the time zone of the session. Its
+                // offset is fixed at logon: it is not the local offset of the
+                // value's date when daylight saving time differs.
+                return value is DateTimeOffset dto ? dto.ToOffset(session.SessionTimeZoneOffset).DateTime : ConvertToDateTime(value);
+            case OraType.IntervalDs:
+                return value switch
                 {
-                    null => null,
-                    DateTimeOffset dto => dto.ToLocalTime().DateTime,
-                    _ => ConvertToDateTime(value),
-                };
-                break;
-            case SharpOraDbType.IntervalDS:
-                m.OraType = OraType.IntervalDs;
-                value = value switch
-                {
-                    null => null,
-                    TimeSpan ts => ts,
+                    TimeSpan => value,
                     TimeOnly to => to.ToTimeSpan(),
                     _ => throw new InvalidCastException($"A value of type {value.GetType()} cannot be bound as INTERVAL DAY TO SECOND."),
                 };
-                break;
-            case SharpOraDbType.Raw:
-            case SharpOraDbType.LongRaw:
-            {
-                m.OraType = oraDbType == SharpOraDbType.Raw ? OraType.Raw : OraType.LongRaw;
-                byte[]? bytes = value is null ? null : ConvertToBytes(value);
-                value = bytes;
-                int length = bytes?.Length ?? 0;
-                if (isPlsql && length > 32767 && m.OraType == OraType.Raw)
-                {
-                    m.OraType = OraType.Blob;
-                    break;
-                }
-                int size = IsOutputDirection ? Math.Max(Size > 0 ? Size : 4000, length) : Math.Max(1, length);
-                m.MaxSize = (uint)size;
-                break;
-            }
-            case SharpOraDbType.Clob:
-            case SharpOraDbType.NClob:
-                m.OraType = OraType.Clob;
-                m.CsForm = oraDbType == SharpOraDbType.NClob ? CsForm.NChar : CsForm.Implicit;
-                value = value is null ? null : ConvertToString(value);
-                break;
-            case SharpOraDbType.Blob:
-                m.OraType = OraType.Blob;
-                value = value is null ? null : ConvertToBytes(value);
-                break;
-            case SharpOraDbType.RefCursor:
-                m.OraType = OraType.Cursor;
-                value = null;
-                break;
-            case SharpOraDbType.Boolean:
-                m.OraType = OraType.Boolean;
-                value = value is null ? null : Convert.ToBoolean(value, System.Globalization.CultureInfo.InvariantCulture);
-                break;
+            case OraType.Boolean:
+                return Convert.ToBoolean(value, culture);
             default:
                 throw new NotSupportedException($"Oracle type {oraDbType} is not supported for binding.");
         }
-        if (m.OraType is OraType.Clob)
-            m.CsForm = m.CsForm == CsForm.None ? CsForm.Implicit : m.CsForm;
-        OraTypeInfo.FinalizeSizes(m);
-        return new BindVar(m)
+    }
+
+    private object?[] ConvertArray(SharpOraDbType oraDbType, ColumnMetadata m, OracleSession session, int count, ref int maxBytes)
+    {
+        if (Direction != ParameterDirection.Input)
+            throw new NotSupportedException($"Parameter '{_parameterName}': array binding only supports input parameters.");
+        if (m.OraType == OraType.Cursor)
+            throw new NotSupportedException($"Parameter '{_parameterName}': a REF CURSOR cannot be used with array binding.");
+        // a byte[] is a RAW value, not an array of numbers, unless the type says so
+        if (_value is not Array array || array.Rank != 1 || (_value is byte[] && m.OraType != OraType.Number))
+            throw new InvalidOperationException($"The value of parameter '{_parameterName}' must be an array because ArrayBindCount is set.");
+        if (array.Length < count)
+            throw new InvalidOperationException($"The value of parameter '{_parameterName}' has {array.Length} elements but ArrayBindCount is {count}.");
+        var values = new object?[count];
+        for (int i = 0; i < count; i++)
         {
-            Value = value,
-            IsInput = IsInputDirection,
-            IsOutput = IsOutputDirection,
-        };
+            var value = array.GetValue(i);
+            if (value is not (null or DBNull))
+                values[i] = ConvertValue(oraDbType, m, value, session, ref maxBytes);
+        }
+        return values;
+    }
+
+    /// <summary>The type for the elements of an array bind: decided by the first value that is not null.</summary>
+    private static SharpOraDbType InferArrayType(DbType? dbType, Array values)
+    {
+        SharpOraDbType? type = null;
+        foreach (var value in values)
+        {
+            if (value is null or DBNull)
+                continue;
+            var t = InferOraDbType(dbType, value);
+            type ??= t;
+            // a single value with fractional seconds needs TIMESTAMP for all
+            if (t != SharpOraDbType.TimeStamp && type != SharpOraDbType.Date)
+                break;
+            if (t == SharpOraDbType.TimeStamp)
+                return type == SharpOraDbType.Date ? t : type.Value;
+        }
+        return type ?? InferOraDbType(dbType, null);
     }
 
     private static string ConvertToString(object value) => value switch

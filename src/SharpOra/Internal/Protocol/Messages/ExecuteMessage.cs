@@ -16,6 +16,7 @@ internal abstract class MessageWithData : Message
 {
     private byte[]? _bitVector;
     private bool _hasBitVector;
+    private bool _hasBitVectorAtSavePoint;
     private int _usedAtSavePoint;
     private int _rowIndexAtSavePoint;
     private bool _retryAtSavePoint;
@@ -52,10 +53,24 @@ internal abstract class MessageWithData : Message
         while (!EndOfResponse)
         {
             buf.SavePoint();
-            _usedAtSavePoint = Cursor.Rows.Used;
-            _rowIndexAtSavePoint = RowIndex;
             _retryAtSavePoint = Retry;
-            byte messageType = buf.ReadUInt8();
+            byte messageType;
+            if (InFetch)
+            {
+                _usedAtSavePoint = Cursor.Rows.Used;
+                _rowIndexAtSavePoint = RowIndex;
+                _hasBitVectorAtSavePoint = _hasBitVector;
+                messageType = buf.ReadUInt8();
+                if (messageType == MessageType.RowData)
+                {
+                    ProcessFetchedRow(buf);
+                    continue;
+                }
+            }
+            else
+            {
+                messageType = buf.ReadUInt8();
+            }
             ProcessMessage(buf, messageType);
         }
     }
@@ -63,8 +78,12 @@ internal abstract class MessageWithData : Message
     public override void OnOutOfPackets()
     {
         // the partially processed message is parsed again from the save point
-        Cursor.Rows.Used = _usedAtSavePoint;
-        RowIndex = _rowIndexAtSavePoint;
+        if (InFetch)
+        {
+            Cursor.Rows.Used = _usedAtSavePoint;
+            RowIndex = _rowIndexAtSavePoint;
+            _hasBitVector = _hasBitVectorAtSavePoint;
+        }
         Retry = _retryAtSavePoint; // ProcessErrorInfo toggles it: keep the restart idempotent
     }
 
@@ -249,6 +268,20 @@ internal abstract class MessageWithData : Message
     internal const uint LobPrefetchSize = 65536;
 
     /// <summary>
+    /// Refuses a query with columns that need a define the driver cannot make.
+    /// To be called between the describe and the define, when no response is
+    /// being read, so that the session stays usable.
+    /// </summary>
+    public static void CheckFetchTypes(Statement stmt)
+    {
+        foreach (var v in stmt.FetchVars ?? [])
+        {
+            if (v.Fetch.OraType is OraType.Json or OraType.Vector)
+                throw new SharpOraException($"Column '{v.Described.Name}': fetching values of type {v.Described.DataTypeName} is not supported. Convert it in the query, for example with JSON_SERIALIZE or FROM_VECTOR.", SharpOraException.ErrorNotSupported);
+        }
+    }
+
+    /// <summary>
     /// When a re-executed query now returns CLOB/BLOB where it previously
     /// returned CHAR/VARCHAR/RAW, the server sends LONG / LONG RAW data.
     /// </summary>
@@ -309,30 +342,31 @@ internal abstract class MessageWithData : Message
         return (_bitVector![column / 8] & (1 << (column % 8))) == 0;
     }
 
+    private void ProcessFetchedRow(ReadBuffer buf)
+    {
+        var vars = Cursor.Statement.FetchVars!;
+        var rows = Cursor.Rows;
+        rows.BeginRow(RowIndex);
+        for (int i = 0; i < vars.Length; i++)
+        {
+            if (!IsDuplicateData(i))
+                ProcessFetchColumn(buf, vars[i].Fetch, rows, i);
+            else if (RowIndex == 0)
+                rows.RepeatPrevious(i);
+            else
+                rows.Repeat(i, RowIndex - 1);
+        }
+        Cursor.LastRowIndex = RowIndex;
+        RowIndex++;
+        Cursor.BufferRowCount = RowIndex;
+        _hasBitVector = false;
+    }
+
     private void ProcessRowData(ReadBuffer buf)
     {
         if (InFetch)
         {
-            var vars = Cursor.Statement.FetchVars!;
-            var rows = Cursor.Rows;
-            for (int i = 0; i < vars.Length; i++)
-            {
-                if (IsDuplicateData(i))
-                {
-                    if (RowIndex == 0)
-                        rows.CopyCell(Cursor.PreviousRows, Cursor.LastRowIndex, i, RowIndex);
-                    else
-                        rows.CopyCell(rows, Cursor.LastRowIndex, i, RowIndex);
-                }
-                else
-                {
-                    ProcessFetchColumn(buf, vars[i].Fetch, rows, RowIndex, i);
-                }
-            }
-            RowIndex++;
-            Cursor.LastRowIndex = RowIndex - 1;
-            Cursor.BufferRowCount = RowIndex;
-            _hasBitVector = false;
+            ProcessFetchedRow(buf);
         }
         else if (OutVars is not null)
         {
@@ -356,12 +390,12 @@ internal abstract class MessageWithData : Message
         }
     }
 
-    private void ProcessFetchColumn(ReadBuffer buf, ColumnMetadata m, RowBuffer rows, int row, int col)
+    private void ProcessFetchColumn(ReadBuffer buf, ColumnMetadata m, RowBuffer rows, int col)
     {
         byte oraType = m.OraType;
         if (m.BufferSize == 0 && oraType is not (OraType.Long or OraType.LongRaw or OraType.Urowid))
         {
-            rows.SetNull(row, col);         // column is null by describe
+            rows.SetNull(col);              // column is null by describe
             return;
         }
         switch (oraType)
@@ -370,13 +404,13 @@ internal abstract class MessageWithData : Message
             {
                 byte numBytes = buf.ReadUInt8();
                 if (numBytes == 0 || numBytes == TnsConst.NullLengthIndicator)
-                    rows.SetNull(row, col);
+                    rows.SetNull(col);
                 else
-                    rows.SetObject(row, col, RowidCodec.Encode(buf.ReadRowid()));
+                    rows.SetObject(col, RowidCodec.Encode(buf.ReadRowid()));
                 return;
             }
             case OraType.Urowid:
-                rows.SetObject(row, col, ReadUrowid(buf));
+                rows.SetObject(col, ReadUrowid(buf));
                 return;
             case OraType.Cursor:
             {
@@ -384,30 +418,49 @@ internal abstract class MessageWithData : Message
                 var child = CreateCursorFromDescribe(buf);
                 child.Statement.CursorId = buf.ReadUB2();
                 child.Statement.IsNested = true;
-                rows.SetObject(row, col, child);
+                rows.SetObject(col, child);
                 return;
             }
             case OraType.Clob:
             case OraType.Blob:
-                rows.SetObject(row, col, ReadPrefetchedLob(buf, m));
+                rows.SetObject(col, ReadPrefetchedLob(buf, m));
                 return;
             case OraType.Bfile:
-                rows.SetObject(row, col, ReadLobWithLength(buf, m));
+                rows.SetObject(col, ReadLobWithLength(buf, m));
                 return;
             case OraType.Object:
+                // object types and XMLTYPE: the other columns are still usable
+                rows.SetObject(col, SkipObject(buf) ? new UnsupportedValue(m) : null);
+                return;
             case OraType.Json:
             case OraType.Vector:
-                throw new SharpOraException($"Fetching columns of type {OraTypeInfo.Name(oraType, m.CsForm)} is not supported.", SharpOraException.ErrorNotSupported);
+                // never defined, so the server does not send them (CheckFetchTypes)
+                throw new SharpOraException($"Unexpected value of type {OraTypeInfo.Name(oraType, m.CsForm)} received.", SharpOraException.ErrorProtocol);
         }
         if (buf.ReadBytesSpan(out var data))
-            rows.SetBytes(row, col, data);
+            rows.SetBytes(col, data);
         else
-            rows.SetNull(row, col);
+            rows.SetNull(col);
         if (oraType is OraType.Long or OraType.LongRaw)
         {
             buf.SkipSB4();                  // null indicator
             buf.SkipUB4();                  // return code
         }
+    }
+
+    /// <summary>Skips an object value (packet.pyx read_dbobject); returns false when it is NULL.</summary>
+    private static bool SkipObject(ReadBuffer buf)
+    {
+        buf.SkipBytesWithLength();          // type OID
+        buf.SkipBytesWithLength();          // OID
+        buf.SkipBytesWithLength();          // snapshot
+        buf.SkipUB2();                      // version
+        uint numBytes = buf.ReadUB4();      // length of data
+        buf.SkipUB2();                      // flags
+        if (numBytes == 0)
+            return false;
+        buf.SkipBytes();
+        return true;
     }
 
     private static string? ReadUrowid(ReadBuffer buf)
@@ -461,7 +514,7 @@ internal abstract class MessageWithData : Message
 
     private CursorState CreateCursorFromDescribe(ReadBuffer buf)
     {
-        var child = new CursorState(new Statement { IsQuery = true }, Cursor.FetchSize);
+        var child = new CursorState(Session, new Statement { IsQuery = true }, Cursor.RequestedFetchSize);
         ProcessDescribeInfo(buf, child);
         child.MoreRowsToFetch = true;
         return child;
@@ -502,7 +555,7 @@ internal abstract class MessageWithData : Message
         if (actualNumBytes < 0 && m.OraType == OraType.Boolean)
             value = null;
         else if (actualNumBytes != 0 && value is not null)
-            throw new SharpOraException($"The value of an output parameter was truncated: {actualNumBytes} bytes or characters are needed. Increase the parameter Size.", 1406);
+            ValueError ??= new SharpOraException($"The value of an output parameter was truncated: {actualNumBytes} bytes or characters are needed. Increase the parameter Size.", 1406);
         return value;
     }
 
@@ -618,87 +671,77 @@ internal abstract class MessageWithData : Message
     // writing binds
     // ------------------------------------------------------------------
 
-    protected static void WriteColumnMetadata(WriteBuffer buf, IEnumerable<ColumnMetadata> columns)
+    protected static void WriteColumnMetadata(WriteBuffer buf, ColumnMetadata m)
     {
-        foreach (var m in columns)
+        byte oraType = m.OraType;
+        uint bufferSize = m.BufferSize;
+        if (oraType is OraType.Rowid or OraType.Urowid)
         {
-            byte oraType = m.OraType;
-            uint bufferSize = m.BufferSize;
-            if (oraType is OraType.Rowid or OraType.Urowid)
-            {
-                oraType = OraType.Varchar;
-                bufferSize = TnsConst.MaxUrowidLength;
-            }
-            uint contFlag = oraType is OraType.Blob or OraType.Clob ? TnsConst.LobPrefetchFlag : 0;
-            contFlag |= m.ContFlag;
-            buf.WriteUInt8(oraType);
-            buf.WriteUInt8(TnsConst.BindUseIndicators);
-            // precision and scale are always written as zero as the server
-            // expects that and complains if any other value is sent
-            buf.WriteUInt8(0);
-            buf.WriteUInt8(0);
-            buf.WriteUB4(bufferSize);
-            buf.WriteUB4(0);                // max num elements
-            buf.WriteUB8(contFlag);
-            buf.WriteUB4(0);                // OID
-            buf.WriteUB2(0);                // version
-            byte csForm = oraType is OraType.Varchar or OraType.Char or OraType.Long or OraType.Clob ? m.CsForm : CsForm.None;
-            buf.WriteUB2(csForm != 0 ? TnsConst.CharsetAl32Utf8 : (ushort)0);
-            buf.WriteUInt8(csForm);
-            buf.WriteUB4(m.LobPrefetchLength); // max chars (LOB prefetch)
-            if (buf.Caps.TtcFieldVersion >= CCap.FieldVersion12_2)
-                buf.WriteUB4(0);            // oaccolid
+            oraType = OraType.Varchar;
+            bufferSize = TnsConst.MaxUrowidLength;
         }
+        uint contFlag = oraType is OraType.Blob or OraType.Clob ? TnsConst.LobPrefetchFlag : 0;
+        contFlag |= m.ContFlag;
+        buf.WriteUInt8(oraType);
+        buf.WriteUInt8(TnsConst.BindUseIndicators);
+        // precision and scale are always written as zero as the server
+        // expects that and complains if any other value is sent
+        buf.WriteUInt8(0);
+        buf.WriteUInt8(0);
+        buf.WriteUB4(bufferSize);
+        buf.WriteUB4(0);                    // max num elements
+        buf.WriteUB8(contFlag);
+        buf.WriteUB4(0);                    // OID
+        buf.WriteUB2(0);                    // version
+        byte csForm = oraType is OraType.Varchar or OraType.Char or OraType.Long or OraType.Clob ? m.CsForm : CsForm.None;
+        buf.WriteUB2(csForm != 0 ? TnsConst.CharsetAl32Utf8 : (ushort)0);
+        buf.WriteUInt8(csForm);
+        buf.WriteUB4(m.LobPrefetchLength);  // max chars (LOB prefetch)
+        if (buf.Caps.TtcFieldVersion >= CCap.FieldVersion12_2)
+            buf.WriteUB4(0);                // oaccolid
     }
 
-    protected void WriteBindParams(WriteBuffer buf, List<BindInfo> binds)
+    /// <summary>Writes the values of all iterations; output-only binds have none when a cursor is re-executed.</summary>
+    protected void WriteBindRows(WriteBuffer buf, List<BindInfo> binds, bool skipOutputBinds)
     {
-        bool hasData = false;
+        bool hasData = false, hasLong = false;
         foreach (var b in binds)
         {
-            if (!b.IsReturnBind)
+            if (HasData(b, skipOutputBinds))
+            {
                 hasData = true;
-        }
-        WriteColumnMetadata(buf, binds.Select(b => b.Var!.Metadata));
-        if (hasData)
-        {
-            for (int i = 0; i < NumExecs; i++)
-            {
-                buf.WriteUInt8(MessageType.RowData);
-                WriteBindParamsRow(buf, binds);
+                hasLong |= b.IsLong;
             }
         }
-    }
-
-    /// <summary>Writes a row of bind values: non-LONG values first, then LONG ones (SQL only).</summary>
-    protected void WriteBindParamsRow(WriteBuffer buf, List<BindInfo> binds)
-    {
-        bool foundLong = false;
-        foreach (var b in binds)
+        if (!hasData)
+            return;
+        // in SQL the non-LONG values come first, then the LONG ones
+        bool longLast = hasLong && !Cursor.Statement.IsPlsql;
+        for (int i = 0; i < NumExecs; i++)
         {
-            if (b.IsReturnBind)
-                continue;
-            if (!Cursor.Statement.IsPlsql && b.IsLong)
-            {
-                foundLong = true;
-                continue;
-            }
-            WriteBindValue(buf, b.Var!);
-        }
-        if (foundLong)
-        {
+            buf.WriteUInt8(MessageType.RowData);
             foreach (var b in binds)
             {
-                if (!b.IsReturnBind && b.IsLong)
-                    WriteBindValue(buf, b.Var!);
+                if (HasData(b, skipOutputBinds) && !(longLast && b.IsLong))
+                    WriteBindValue(buf, b.Var!, i);
+            }
+            if (!longLast)
+                continue;
+            foreach (var b in binds)
+            {
+                if (b.IsLong && HasData(b, skipOutputBinds))
+                    WriteBindValue(buf, b.Var!, i);
             }
         }
     }
 
-    internal static void WriteBindValue(WriteBuffer buf, BindVar v)
+    private static bool HasData(BindInfo b, bool skipOutputBinds) =>
+        !b.IsReturnBind && !(skipOutputBinds && b.BindDir == TnsConst.BindDirOutput);
+
+    private static void WriteBindValue(WriteBuffer buf, BindVar v, int iteration)
     {
         var m = v.Metadata;
-        object? value = v.IsInput ? v.Value : null;
+        object? value = !v.IsInput ? null : v.Values is { } values ? values[iteration] : v.Value;
         if (value is null)
         {
             if (m.OraType == OraType.Boolean)
@@ -725,12 +768,8 @@ internal abstract class MessageWithData : Message
             case OraType.Long:
             case OraType.Rowid:
             case OraType.Urowid:
-            {
-                var s = (string)value;
-                var bytes = m.CsForm == CsForm.NChar ? Encoding.BigEndianUnicode.GetBytes(s) : Encoding.UTF8.GetBytes(s);
-                buf.WriteBytesWithLength(bytes);
+                buf.WriteStringWithLength((string)value, m.CsForm == CsForm.NChar ? Encoding.BigEndianUnicode : Encoding.UTF8);
                 break;
-            }
             case OraType.Raw:
             case OraType.LongRaw:
                 buf.WriteBytesWithLength((byte[])value);
@@ -1015,28 +1054,30 @@ internal sealed class ExecuteMessage : MessageWithData
         buf.WriteUB4(0);                    // al8i4[11] fetch pos
         buf.WriteUB4(0);                    // al8i4[12]
         if (stmt.RequiresDefine)
-            WriteColumnMetadata(buf, stmt.FetchVars!.Select(v => v.Define));
+        {
+            foreach (var v in stmt.FetchVars!)
+                WriteColumnMetadata(buf, v.Define);
+        }
         else if (numParams > 0)
-            WriteBindParams(buf, binds);
+        {
+            foreach (var b in binds)
+                WriteColumnMetadata(buf, b.Var!.Metadata);
+            WriteBindRows(buf, binds, skipOutputBinds: false);
+        }
     }
 
     private void WriteReExecuteMessage(WriteBuffer buf)
     {
         var stmt = Cursor.Statement;
         var binds = stmt.Binds;
-        List<BindInfo>? inputBinds = null;
-        if (binds.Count > 0)
+        if (binds.Count > 0 && !stmt.IsQuery && !stmt.IsReturning)
         {
-            if (!stmt.IsQuery && !stmt.IsReturning)
+            OutVars = [];
+            foreach (var b in binds)
             {
-                OutVars = [];
-                foreach (var b in binds)
-                {
-                    if (b.BindDir != TnsConst.BindDirInput && b.Var is not null)
-                        OutVars.Add(b.Var);
-                }
+                if (b.BindDir != TnsConst.BindDirInput && b.Var is not null)
+                    OutVars.Add(b.Var);
             }
-            inputBinds = binds.Where(b => b.BindDir != TnsConst.BindDirOutput && !b.IsReturnBind).ToList();
         }
         uint options1 = 0, options2 = 0, numIters;
         if (FunctionCode == TtcFunction.ReExecuteAndFetch)
@@ -1056,14 +1097,7 @@ internal sealed class ExecuteMessage : MessageWithData
         buf.WriteUB4(numIters);
         buf.WriteUB4(options1);
         buf.WriteUB4(options2);
-        if (inputBinds is { Count: > 0 })
-        {
-            for (int i = 0; i < NumExecs; i++)
-            {
-                buf.WriteUInt8(MessageType.RowData);
-                WriteBindParamsRow(buf, inputBinds);
-            }
-        }
+        WriteBindRows(buf, binds, skipOutputBinds: true);
     }
 
     public override void Process(ReadBuffer buf)
@@ -1074,7 +1108,7 @@ internal sealed class ExecuteMessage : MessageWithData
             Error.Position = (int)Math.Min(Error.RowCount, int.MaxValue);
         if (!ParseOnly)
             stmt.Executed = true;
-        if (stmt.RequiresDefine)
+        if (stmt.RequiresDefine && !ParseOnly)
         {
             if (stmt.Sql.Length == 0 || Resend)
                 stmt.RequiresDefine = false; // REF CURSOR: the define round trip also fetched

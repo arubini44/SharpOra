@@ -3,6 +3,8 @@
 // Copyright (c) 2020, 2026, Oracle and/or its affiliates. Dual-licensed under
 // Apache-2.0 / UPL-1.0; see THIRD-PARTY-NOTICES.md.
 
+using System.Text;
+
 namespace SharpOra.Internal.Protocol.Messages;
 
 /// <summary>A LOB operation (create temporary, read, write, get length, trim, free).</summary>
@@ -27,8 +29,16 @@ internal sealed class LobOpMessage : Message
     /// <summary>Data to write (already encoded).</summary>
     public ReadOnlyMemory<byte>? Data { get; set; }
 
-    /// <summary>Data read from the LOB (raw bytes as sent by the server).</summary>
-    public byte[]? ReadData { get; private set; }
+    /// <summary>Where a read stores the bytes of a BLOB.</summary>
+    public Memory<byte> ByteDestination { get; init; }
+
+    /// <summary>Where a read stores the characters of a CLOB, sent in the given encoding.</summary>
+    public Memory<char> CharDestination { get; init; }
+
+    public Encoding? Encoding { get; init; }
+
+    /// <summary>Bytes or characters stored by a read.</summary>
+    public int ReadCount { get; private set; }
 
     public bool BoolFlag { get; private set; }
 
@@ -77,10 +87,22 @@ internal sealed class LobOpMessage : Message
     {
         if (messageType == MessageType.LobData)
         {
-            ReadData = buf.ReadBytesSpan(out var data) ? data.ToArray() : [];
+            if (buf.ReadBytesSpan(out var data))
+                Store(data);
             return;
         }
         base.ProcessMessage(buf, messageType);
+    }
+
+    private void Store(ReadOnlySpan<byte> data)
+    {
+        int count = data.Length;
+        bool fits = Encoding is null
+            ? data.TryCopyTo(ByteDestination.Span)
+            : Encoding.TryGetChars(data, CharDestination.Span, out count);
+        if (!fits)
+            throw new SharpOraException("The server returned more LOB data than requested.", SharpOraException.ErrorProtocol);
+        ReadCount = count;
     }
 
     protected override void ProcessReturnParameters(ReadBuffer buf)

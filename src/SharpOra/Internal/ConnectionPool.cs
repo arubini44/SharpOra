@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using SharpOra.Internal.Protocol;
 
 namespace SharpOra.Internal;
 
@@ -11,45 +10,55 @@ internal sealed class ConnectionPool : IDisposable
 {
     private static readonly ConcurrentDictionary<string, ConnectionPool> Pools = new(StringComparer.Ordinal);
 
-    private readonly SharpOraConnectionStringBuilder _settings;
+    private readonly ConnectionSettings _settings;
     private readonly SemaphoreSlim _slots;
     private readonly Stack<IdleSession> _idle = new();
     private readonly Lock _lock = new();
     private readonly Timer _pruneTimer;
     private int _generation;
     private int _total;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     private readonly record struct IdleSession(OracleSession Session, long ReturnedAt);
 
-    private ConnectionPool(SharpOraConnectionStringBuilder settings)
+    /// <summary>Creates a pool that is not registered globally (used by data sources).</summary>
+    public ConnectionPool(ConnectionSettings settings)
     {
-        _settings = new SharpOraConnectionStringBuilder(settings.ConnectionString);
-        int max = Math.Max(1, _settings.MaxPoolSize);
-        if (_settings.MinPoolSize > max)
+        _settings = settings;
+        int max = settings.MaxPoolSize;
+        if (settings.MinPoolSize > max)
             throw new ArgumentException("Min Pool Size cannot be greater than Max Pool Size.");
         _slots = new SemaphoreSlim(max, max);
         var interval = TimeSpan.FromSeconds(Math.Clamp(_settings.ConnectionIdleTimeout / 2.0, 1, 30));
         _pruneTimer = new Timer(static s => ((ConnectionPool)s!).Prune(), this, interval, interval);
     }
 
-    public static ConnectionPool Get(string connectionString, SharpOraConnectionStringBuilder settings) =>
-        Pools.GetOrAdd(connectionString, static (_, s) => new ConnectionPool(s), settings);
+    public ConnectionSettings Settings => _settings;
 
-    /// <summary>Creates a pool that is not registered globally (used by data sources).</summary>
-    public static ConnectionPool CreateUnregistered(SharpOraConnectionStringBuilder settings) => new(settings);
+    /// <summary>The registered pool for a connection string, if there is one already.</summary>
+    public static ConnectionPool? Find(string connectionString) => Pools.GetValueOrDefault(connectionString);
 
-    public static void Clear(string connectionString, SharpOraConnectionStringBuilder settings)
+    /// <summary>The registered pool for the settings, created at the first use.</summary>
+    public static ConnectionPool Get(ConnectionSettings settings)
     {
-        if (Pools.TryGetValue(connectionString, out var pool))
+        if (Pools.TryGetValue(settings.ConnectionString, out var pool))
+            return pool;
+        // GetOrAdd alone could create two pools: the timer would keep the one in excess alive
+        lock (Pools)
+            return Pools.GetOrAdd(settings.ConnectionString, static (_, s) => new ConnectionPool(s), settings);
+    }
+
+    /// <summary>Clears the registered pools for the settings, also when these have lost the password after an open.</summary>
+    public static void Clear(ConnectionSettings settings)
+    {
+        if (Find(settings.ConnectionString) is { } pool)
         {
             pool.Clear();
             return;
         }
-        // the connection string may have had its password removed after open
         foreach (var p in Pools.Values)
         {
-            if (string.Equals(p._settings.ConnectionStringWithoutPassword(), settings.ConnectionStringWithoutPassword(), StringComparison.Ordinal))
+            if (string.Equals(p._settings.ConnectionStringWithoutPassword, settings.ConnectionStringWithoutPassword, StringComparison.Ordinal))
                 p.Clear();
         }
     }
@@ -60,14 +69,8 @@ internal sealed class ConnectionPool : IDisposable
             pool.Clear();
     }
 
-    public static async ValueTask<OracleSession> OpenSessionAsync(SharpOraConnectionStringBuilder settings, bool async, CancellationToken cancellationToken)
+    public static async ValueTask<OracleSession> OpenSessionAsync(ConnectionSettings settings, bool async, CancellationToken cancellationToken)
     {
-        uint authMode = settings.DbaPrivilege.ToUpperInvariant() switch
-        {
-            "SYSDBA" => TnsConst.AuthModeSysDba,
-            "SYSOPER" => TnsConst.AuthModeSysOper,
-            _ => 0,
-        };
         var session = new OracleSession();
         try
         {
@@ -76,8 +79,8 @@ internal sealed class ConnectionPool : IDisposable
                 DataSource = settings.DataSource,
                 User = settings.UserId,
                 Password = settings.Password,
-                ConnectTimeout = TimeSpan.FromSeconds(settings.ConnectionTimeout <= 0 ? 15 : settings.ConnectionTimeout),
-                AuthModeFlags = authMode,
+                ConnectTimeout = settings.OpenTimeout,
+                AuthModeFlags = settings.AuthMode,
             }, async, cancellationToken).ConfigureAwait(false);
             session.StatementCacheSize = settings.StatementCacheSize;
             return session;
@@ -92,7 +95,7 @@ internal sealed class ConnectionPool : IDisposable
     public async ValueTask<OracleSession> RentAsync(bool async, CancellationToken cancellationToken)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var timeout = TimeSpan.FromSeconds(_settings.ConnectionTimeout <= 0 ? 15 : _settings.ConnectionTimeout);
+        var timeout = _settings.OpenTimeout;
         bool acquired = async
             ? await _slots.WaitAsync(timeout, cancellationToken).ConfigureAwait(false)
             : _slots.Wait(timeout, cancellationToken);
@@ -110,22 +113,18 @@ internal sealed class ConnectionPool : IDisposable
                 }
                 if (session is null)
                     break;
-                if (!IsUsable(session))
+                // CheckIdle notices, without a round trip, a connection that
+                // the server or a firewall has closed in the meantime
+                if (!IsUsable(session) || !session.CheckIdle())
                 {
                     await DestroyAsync(session, async).ConfigureAwait(false);
                     continue;
                 }
-                if (_settings.ValidateConnection)
+                if (_settings.ValidateConnection && !await ValidateAsync(session, async, (int)timeout.TotalSeconds, cancellationToken).ConfigureAwait(false))
                 {
-                    try
-                    {
-                        await session.PingAsync(async, cancellationToken).ConfigureAwait(false);
-                    }
-                    catch (SharpOraException)
-                    {
-                        await DestroyAsync(session, async).ConfigureAwait(false);
-                        continue;
-                    }
+                    await DestroyAsync(session, async).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    continue;
                 }
                 return session;
             }
@@ -143,9 +142,25 @@ internal sealed class ConnectionPool : IDisposable
         }
     }
 
+    /// <summary>Pings the server; a connection that does not answer in time is not valid.</summary>
+    private static async ValueTask<bool> ValidateAsync(OracleSession session, bool async, int timeoutSeconds, CancellationToken cancellationToken)
+    {
+        using var operation = session.BeginOperation(owner: null, cancellationToken, timeoutSeconds);
+        try
+        {
+            await session.PingAsync(async).ConfigureAwait(false);
+            return true;
+        }
+        catch (SharpOraException)
+        {
+            return false;
+        }
+    }
+
     private bool IsUsable(OracleSession session)
     {
-        if (!session.IsOpen || session.PoolGeneration != Volatile.Read(ref _generation))
+        // a pending error means that the server is about to close the session
+        if (!session.IsOpen || session.ReadBuffer.PendingErrorNum != 0 || session.PoolGeneration != Volatile.Read(ref _generation))
             return false;
         int lifetime = _settings.ConnectionLifetime;
         return lifetime <= 0 || Environment.TickCount64 - session.CreatedAt < lifetime * 1000L;
@@ -155,24 +170,17 @@ internal sealed class ConnectionPool : IDisposable
     {
         try
         {
-            if (session.IsOpen && session.TxnInProgress)
-            {
-                // like ODP.NET: uncommitted work is rolled back when a
-                // connection goes back to the pool
-                try
-                {
-                    await session.RollbackAsync(async, CancellationToken.None).ConfigureAwait(false);
-                }
-                catch (SharpOraException)
-                {
-                    session.MarkBroken();
-                }
-            }
+            // Like ODP.NET: uncommitted work is rolled back when a connection
+            // goes back to the pool. A session still used by another thread
+            // cannot be given to anybody else.
+            if (session.IsOpen && (session.IsBusy || (session.TxnInProgress && !await session.TryRollbackAsync(async).ConfigureAwait(false))))
+                session.MarkBroken();
             if (_disposed || !IsUsable(session))
             {
                 await DestroyAsync(session, async).ConfigureAwait(false);
                 return;
             }
+            session.TrimBuffers();
             lock (_lock)
                 _idle.Push(new IdleSession(session, Environment.TickCount64));
         }

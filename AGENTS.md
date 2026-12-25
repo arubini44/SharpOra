@@ -32,8 +32,10 @@ src/SharpOra/                  # the library (NuGet package "SharpOra")
   Internal/Protocol/           # transport, buffers, capabilities, auth crypto, TNS constants
   Internal/Protocol/Messages/  # TTC messages (connect, auth, execute/fetch, LOB ops)
   Internal/Protocol/Codecs/    # NUMBER, DATE/TIMESTAMP, ROWID
-tests/SharpOra.Tests/          # unit tests, no database
+tests/SharpOra.Tests/          # unit tests, no database (codecs, and the whole driver against the fake server)
+tests/SharpOra.FakeServer/     # minimal in-process Oracle server used by unit tests and benchmarks
 tests/SharpOra.IntegrationTests/  # real database; differential tests vs ODP.NET; Dapper
+benchmarks/SharpOra.Benchmarks/   # client-side cost of the driver, against the fake server
 samples/SharpOra.Sample/       # console app: connect, query, PL/SQL, LOB round trip
 ```
 
@@ -46,6 +48,7 @@ dotnet build
 dotnet test --project tests/SharpOra.Tests                 # unit tests
 dotnet test --project tests/SharpOra.IntegrationTests      # needs the env vars below
 dotnet publish samples/SharpOra.Sample -r win-x64 -p:PublishAot=true   # AOT check
+dotnet run -c Release --project benchmarks/SharpOra.Benchmarks [filter]   # before and after a performance change
 ```
 
 - Library targets: `net10.0;net11.0`. Keep both; the .NET 11 SDK builds both.
@@ -143,7 +146,9 @@ Character sets: the client uses AL32UTF8 and the server converts character data.
 6. Pooling and robustness (pool limits and idle timeout, statement cache, `CommandTimeout`, cancellation via break/reset, broken-connection detection, `ClearPool`). **Done.**
 7. Ecosystem (Dapper suite, `DbDataSource` examples, AOT sample, NuGet packaging with Source Link, symbols, README, icon). **In progress.**
 
-Later / optional: TLS (TCPS) and wallets, NNE (port from go-ora), tnsnames.ora, array binding (`ArrayBindCount`), implicit results, batching, JSON and VECTOR, statement pipelining.
+Done after milestone 6: array binding (`ArrayBindCount`, input binds of DML only), implicit results (`NextResult`), `CommandBehavior.SchemaOnly`.
+
+Later / optional: TLS (TCPS) and wallets, NNE (port from go-ora), tnsnames.ora, batching (`DbBatch`), JSON and VECTOR, statement pipelining, streaming LOBs without buffering them.
 
 **Out of scope until explicitly decided:** Kerberos/RADIUS/OS authentication, Advanced Queuing, object types/UDTs and collections, XMLType, DRCP, sharding, Application Continuity, EF Core provider, servers before 12.1, 10G-only verifiers.
 
@@ -152,9 +157,19 @@ Later / optional: TLS (TCPS) and wallets, NNE (port from go-ora), tnsnames.ora, 
 - **Differential tests are the main safety net:** run the same SQL through SharpOra and ODP.NET against the same database and assert identical values and types. Cover edge cases: NUMBER extremes (max precision, negatives, tiny/huge exponents, `-0`, integers beyond `long`), dates before 1900 and around DST changes, multi-byte characters, `''` vs NULL, CLOB/BLOB around chunk boundaries.
 - Every encoder/decoder has unit tests with byte vectors taken from the reference implementations' tests or captured from real traffic.
 - A bug fix comes with a test that fails without the fix.
+- `SharpOra.FakeServer` tests the driver's state machine: cancellation, timeouts, lost connections, responses split at any point, cursors given back. It was written from the same reference as the driver, so it cannot prove a packet layout right: anything that changes what is sent still needs the integration tests. Its base class asserts that the server saw no protocol violation; keep it that way.
 - Integration tests create their own objects with the `SHO_` prefix (`TestDb.UniqueName`) and drop them afterwards. Never point them at a production database.
 - `Oracle.ManagedDataAccess.Core` and Dapper are referenced **only** by test projects, never by the library.
 - To debug the protocol, compare Wireshark captures of SharpOra and python-oracledb running the same statement. Never commit captures.
+
+## Session state rules
+
+These invariants live in `OracleSession` and are easy to break:
+
+- An *operation* (`BeginOperation`) is what the application sees; it makes zero or more *calls* (round trips). A break is sent only while a call is in progress. Sent at any other time, the server would apply it to the next call, which may belong to another user of the pool.
+- A request is serialized completely before anything is sent. If a value cannot be converted, the request is dropped (`WriteBuffer.Abandon`) and the connection stays usable.
+- An error found while *reading* a response must not be thrown in the middle of it: store it (`Message.ValueError`) and raise it once the response has been read. Any exception thrown while reading marks the session as broken.
+- A break that is not answered within `BreakResponseTimeout` closes the connection. Nobody waits forever.
 
 ## Coding conventions
 

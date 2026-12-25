@@ -42,6 +42,12 @@ internal abstract class Message
     public ErrorInfo Error { get; } = new();
     public (int Number, string Message)? Warning { get; protected set; }
 
+    /// <summary>
+    /// An error detected by the driver in a value of the response. It is raised
+    /// once the whole response has been read, so that the session stays usable.
+    /// </summary>
+    protected SharpOraException? ValueError { get; set; }
+
     /// <summary>Error message read from a REFUSE packet during connect.</summary>
     public string? RefuseMessage { get; set; }
 
@@ -377,11 +383,15 @@ internal abstract class Message
         }
     }
 
-    /// <summary>Raises the server error, if one occurred.</summary>
+    /// <summary>Raises the server error, or the one found in the values, if one occurred.</summary>
     public void CheckAndThrow()
     {
         if (!ErrorOccurred)
+        {
+            if (ValueError is not null)
+                throw ValueError;
             return;
+        }
         int offset = Error.Position;
         if (offset == 0)
             offset = (int)Math.Min(Error.RowCount, int.MaxValue);

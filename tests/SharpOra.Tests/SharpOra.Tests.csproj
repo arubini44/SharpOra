@@ -14,5 +14,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\SharpOra\SharpOra.csproj" />
+    <ProjectReference Include="..\SharpOra.FakeServer\SharpOra.FakeServer.csproj" />
   </ItemGroup>
 </Project>

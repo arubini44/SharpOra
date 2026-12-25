@@ -20,7 +20,8 @@ internal sealed class WriteBuffer
 {
     private readonly Transport _transport;
     private readonly Capabilities _caps;
-    private byte[] _out = new byte[16 * 1024];
+    private const int InitialSize = 16 * 1024;
+    private byte[] _out;
     private int _end;            // total bytes of completed packets + current packet
     private int _packetStart;    // start of the current packet in _out
     private bool _inRequest;
@@ -28,11 +29,13 @@ internal sealed class WriteBuffer
     private byte _packetFlags;
     private ushort _dataFlags;
     private byte _seqNum;
+    private byte _seqNumAtStart;
 
-    public WriteBuffer(Transport transport, Capabilities caps)
+    public WriteBuffer(Transport transport, Capabilities caps, int initialSize = InitialSize)
     {
         _transport = transport;
         _caps = caps;
+        _out = new byte[initialSize];
     }
 
     public Capabilities Caps => _caps;
@@ -52,7 +55,23 @@ internal sealed class WriteBuffer
         _packetFlags = packetFlags;
         _dataFlags = dataFlags;
         _inRequest = true;
+        _seqNumAtStart = _seqNum;
         BeginPacket();
+    }
+
+    /// <summary>Forgets a request that could not be completed: nothing has been sent.</summary>
+    public void Abandon()
+    {
+        _end = 0;
+        _inRequest = false;
+        _seqNum = _seqNumAtStart;
+    }
+
+    /// <summary>Releases the memory of a large request.</summary>
+    public void Trim()
+    {
+        if (_out.Length > 64 * 1024 && _end == 0)
+            _out = new byte[InitialSize];
     }
 
     private void BeginPacket()
@@ -120,14 +139,6 @@ internal sealed class WriteBuffer
         if (_end > 0)
             await _transport.WriteAsync(_out.AsMemory(0, _end), cancellationToken).ConfigureAwait(false);
         _end = 0;
-    }
-
-    public ValueTask FlushAsync(bool async, CancellationToken cancellationToken)
-    {
-        if (async)
-            return FlushAsync(cancellationToken);
-        Flush();
-        return default;
     }
 
     private void EnsureCapacity(int size)
@@ -326,6 +337,18 @@ internal sealed class WriteBuffer
             value = value[chunk..];
         }
         WriteUB4(0);
+    }
+
+    /// <summary>Writes a length-prefixed string in the given encoding.</summary>
+    public void WriteStringWithLength(string value, Encoding encoding)
+    {
+        int max = encoding.GetMaxByteCount(value.Length);
+        byte[]? rented = null;
+        Span<byte> bytes = max <= 1024 ? stackalloc byte[max] : (rented = ArrayPool<byte>.Shared.Rent(encoding.GetByteCount(value)));
+        int n = encoding.GetBytes(value, bytes);
+        WriteBytesWithLength(bytes[..n]);
+        if (rented is not null)
+            ArrayPool<byte>.Shared.Return(rented);
     }
 
     /// <summary>Writes a ub4 length followed (if non-empty) by the length-prefixed bytes.</summary>

@@ -70,14 +70,16 @@ SharpOra accepts the usual ODP.NET keywords:
 | `User Id`, `Password` | Credentials |
 | `Pooling` | Turns connection pooling on or off (default `true`) |
 | `Min Pool Size`, `Max Pool Size` | Pool size limits |
-| `Connection Timeout` | Seconds to wait when opening a connection |
+| `Connection Timeout` | Seconds to wait when opening a connection, logon included, or for a free pooled connection (default 15) |
 | `Connection Lifetime`, `Connection Idle Timeout` | When pooled connections are retired |
 | `Statement Cache Size` | Number of parsed statements cached per connection |
-| `Validate Connection` | Pings a pooled connection before handing it out |
+| `Validate Connection` | Pings a pooled connection before handing it out. Without it, SharpOra still notices, with no round trip, a connection that the server has closed in the meantime |
 | `DBA Privilege` | `SYSDBA` / `SYSOPER` logins |
 | `Persist Security Info` | Whether `ConnectionString` still contains the password after the connection is opened |
 
 `SharpOraConnectionStringBuilder` builds and parses these strings. SharpOra does not read `tnsnames.ora` yet. Passwords never appear in exception messages, logs or `ToString()` output.
+
+If you move a lot of data, a connect descriptor with `(SDU=65535)` allows larger network packets when the server is configured for them.
 
 ## Type mapping
 
@@ -100,12 +102,36 @@ Parameters bind by name (`:name`) by default. Set `SharpOraCommand.BindByName = 
 ## Features
 
 - Connect and authenticate with O5LOGON using 11G and 12C verifiers. Connect redirects are followed.
-- Queries with array fetch (`FetchSize`), column metadata and a minimal `GetSchemaTable`.
+- Queries with array fetch, column metadata and a minimal `GetSchemaTable`. By default the number of rows per round trip grows with the size of the result; set `FetchSize` to fix it. `CommandBehavior.SchemaOnly` describes a query without executing it.
 - DML with affected row counts, `ExecuteScalar`, and transactions. Outside a transaction, statements autocommit, as in ODP.NET.
-- PL/SQL anonymous blocks and stored procedures, including `OUT`/`IN OUT` parameters and `REF CURSOR` outputs.
+- [Array binding](#array-binding): one round trip for many rows.
+- PL/SQL anonymous blocks and stored procedures, including `OUT`/`IN OUT` parameters and `REF CURSOR` outputs. Result sets returned with `DBMS_SQL.RETURN_RESULT` are read with `ExecuteReader` and `NextResult`.
 - Oracle errors are raised as `SharpOraException`. `Number` holds the ORA code, and the error offset is included when the server sends one.
 - CLOB/BLOB reads and writes of any size.
-- Connection pool, statement cache, `CommandTimeout`, and `Cancel()`/`CancellationToken`, which interrupt the running call with ORA-01013. Servers on Linux/Unix notice the interrupt immediately only through an out-of-band break (TCP urgent data). SharpOra uses one when the client is not on Windows and the server allows it, as python-oracledb does. Otherwise the call is interrupted when it completes.
+- Connection pool and statement cache.
+- `CommandTimeout`, `Cancel()` and `CancellationToken`; see [Cancellation and timeouts](#cancellation-and-timeouts).
+
+### Array binding
+
+Set `ArrayBindCount` and give every parameter an array: the statement runs once per element, in a single round trip.
+
+```csharp
+await using var insert = new SharpOraCommand("insert into items (id, name) values (:id, :name)", connection)
+{
+    ArrayBindCount = ids.Length,
+};
+insert.Parameters.Add("id", ids);       // int[]
+insert.Parameters.Add("name", names);   // string?[]; null elements are NULL
+int inserted = await insert.ExecuteNonQueryAsync();
+```
+
+It works with `INSERT`, `UPDATE`, `DELETE` and `MERGE` and with input parameters only, not with PL/SQL or `RETURNING`. Execution stops at the first error. Outside a transaction the whole command is then rolled back; inside a transaction the rows already processed stay part of it, and you decide.
+
+### Cancellation and timeouts
+
+`Cancel()` interrupts its own command only. `CommandTimeout` and a `CancellationToken` cover the execution, later fetches and LOB reads. An interrupted call fails with ORA-01013 (`OperationCanceledException` for a token) and the connection stays usable.
+
+Servers on Linux/Unix notice an interrupt immediately only through an out-of-band break (TCP urgent data). SharpOra uses one when the client is not on Windows and the server allows it, as python-oracledb does. Otherwise the server notices the interrupt only when the call completes. If it does not answer within 10 seconds, SharpOra gives up the connection and closes it, and the caller gets the cancellation or a timeout error. In that case the outcome of the statement is unknown: the server may still complete it, and commit it if it was running outside a transaction.
 
 ## Limitations
 
@@ -113,8 +139,8 @@ These are not supported yet:
 
 - TLS (TCPS), wallets, Native Network Encryption, `tnsnames.ora`.
 - Kerberos, RADIUS and OS authentication.
-- Array binding, implicit results, batching, and the JSON and VECTOR types.
-- Object types/UDTs, collections, XMLType, Advanced Queuing, DRCP, sharding, Application Continuity.
+- Batching (`DbBatch`), and the JSON and VECTOR types: a query with such a column is refused with a clear error. Convert the column in SQL, for example with `JSON_SERIALIZE`.
+- Object types/UDTs, collections, XMLType, Advanced Queuing, DRCP, sharding, Application Continuity. The other columns of a query with an object column can still be read.
 - An Entity Framework Core provider.
 - Servers older than 12.1 and accounts with only a 10G verifier.
 
@@ -125,7 +151,10 @@ The client character set is AL32UTF8, and the server converts character data to 
 ```powershell
 dotnet build
 dotnet test --project tests/SharpOra.Tests            # unit tests, no database needed
+dotnet run -c Release --project benchmarks/SharpOra.Benchmarks    # client-side cost, no database needed
 ```
+
+The unit tests and the benchmarks run the whole driver against a small fake server (`tests/SharpOra.FakeServer`) that speaks the protocol on a local socket. It checks what the driver sends and how it reacts to cancellation, lost connections and split packets. It does not replace the integration tests: only a real database shows that Oracle agrees.
 
 Integration tests read their connection strings from environment variables. When a variable is not set, the tests for that target are skipped:
 

@@ -9,7 +9,7 @@ namespace SharpOra;
 public sealed class SharpOraConnection : DbConnection
 {
     private string _connectionString = string.Empty;
-    private SharpOraConnectionStringBuilder _settings = new();
+    private ConnectionSettings _settings = ConnectionSettings.Empty;
     private ConnectionState _state = ConnectionState.Closed;
     private OracleSession? _session;
     private ConnectionPool? _pool;
@@ -28,7 +28,8 @@ public sealed class SharpOraConnection : DbConnection
 
     internal SharpOraConnection(SharpOraDataSource dataSource)
     {
-        ConnectionString = dataSource.FullConnectionString;
+        _settings = dataSource.Settings;
+        _connectionString = _settings.PublicConnectionString;
         _pool = dataSource.Pool;
     }
 
@@ -41,9 +42,10 @@ public sealed class SharpOraConnection : DbConnection
         {
             if (_state != ConnectionState.Closed)
                 throw new InvalidOperationException("The connection string cannot be changed while the connection is open.");
-            _connectionString = value ?? string.Empty;
-            _settings = new SharpOraConnectionStringBuilder(_connectionString);
-            _pool = null;
+            value ??= string.Empty;
+            _pool = ConnectionPool.Find(value);
+            _settings = _pool?.Settings ?? new ConnectionSettings(value);
+            _connectionString = value;
         }
     }
 
@@ -79,9 +81,10 @@ public sealed class SharpOraConnection : DbConnection
     internal OracleSession Session =>
         _session ?? throw new InvalidOperationException("The connection is not open.");
 
-    internal SharpOraTransaction? Transaction { get; set; }
+    /// <summary>The session if the connection is open, for calls from other threads.</summary>
+    internal OracleSession? CurrentSession => _session;
 
-    internal SharpOraConnectionStringBuilder Settings => _settings;
+    internal SharpOraTransaction? Transaction { get; set; }
 
     /// <summary>The reader currently open on this connection, if any.</summary>
     internal SharpOraDataReader? OpenReader { get; set; }
@@ -105,7 +108,7 @@ public sealed class SharpOraConnection : DbConnection
         {
             if (_settings.Pooling)
             {
-                _pool ??= ConnectionPool.Get(_connectionString, _settings);
+                _pool ??= ConnectionPool.Get(_settings);
                 _session = await _pool.RentAsync(async, cancellationToken).ConfigureAwait(false);
             }
             else
@@ -121,15 +124,13 @@ public sealed class SharpOraConnection : DbConnection
             _session = null;
             throw;
         }
-        if (!_settings.PersistSecurityInfo && _settings.ContainsKey("Password"))
-        {
-            // keep the pool association but hide the password from ConnectionString
-            var pool = _pool;
-            _connectionString = _settings.ConnectionStringWithoutPassword();
-            _pool = pool;
-        }
-        OnStateChange(new StateChangeEventArgs(ConnectionState.Closed, ConnectionState.Open));
+        // hides the password; the connection can still be opened again
+        _connectionString = _settings.PublicConnectionString;
+        OnStateChange(StateOpened);
     }
+
+    private static readonly StateChangeEventArgs StateOpened = new(ConnectionState.Closed, ConnectionState.Open);
+    private static readonly StateChangeEventArgs StateClosed = new(ConnectionState.Open, ConnectionState.Closed);
 
     /// <inheritdoc />
     public override void Close() => CloseAsync(async: false).GetAwaiter().GetResult();
@@ -145,7 +146,7 @@ public sealed class SharpOraConnection : DbConnection
         {
             // release the reader's cursor while the session is still attached
             OpenReader = null;
-            await reader.CloseFromConnectionAsync(async).ConfigureAwait(false);
+            reader.CloseFromConnection();
         }
         var session = _session;
         _session = null;
@@ -162,7 +163,7 @@ public sealed class SharpOraConnection : DbConnection
                 await session.CloseAsync(async).ConfigureAwait(false);
         }
         _state = ConnectionState.Closed;
-        OnStateChange(new StateChangeEventArgs(ConnectionState.Open, ConnectionState.Closed));
+        OnStateChange(StateClosed);
     }
 
     /// <inheritdoc />
@@ -214,16 +215,17 @@ public sealed class SharpOraConnection : DbConnection
 
     private async ValueTask PingAsync(bool async, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var session = Session;
         CheckNoOpenReader();
-        session.EnterBusy();
+        using var operation = session.BeginOperation(this, cancellationToken);
         try
         {
-            await session.PingAsync(async, cancellationToken).ConfigureAwait(false);
+            await session.PingAsync(async).ConfigureAwait(false);
         }
-        finally
+        catch (SharpOraException e) when (operation.Translate(e) is { } translated)
         {
-            session.ExitBusy();
+            throw translated;
         }
     }
 
@@ -283,7 +285,10 @@ public sealed class SharpOraConnection : DbConnection
     public static void ClearPool(SharpOraConnection connection)
     {
         ArgumentNullException.ThrowIfNull(connection);
-        ConnectionPool.Clear(connection._connectionString, connection._settings);
+        if (connection._pool is { } pool)
+            pool.Clear(); // also the pool of a data source
+        else
+            ConnectionPool.Clear(connection._settings);
     }
 
     /// <summary>Closes all idle pooled connections of every pool.</summary>

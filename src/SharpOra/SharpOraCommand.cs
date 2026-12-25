@@ -17,7 +17,8 @@ public sealed class SharpOraCommand : DbCommand
     private SharpOraConnection? _connection;
     private SharpOraTransaction? _transaction;
     private int _commandTimeout;
-    private int _fetchSize = 100;
+    private int _fetchSize; // 0 = not set
+    private int _arrayBindCount;
 
     /// <summary>Creates a command.</summary>
     public SharpOraCommand()
@@ -45,7 +46,11 @@ public sealed class SharpOraCommand : DbCommand
         set => _commandText = value ?? string.Empty;
     }
 
-    /// <summary>Timeout in seconds (0 = no timeout, the default as in ODP.NET). When it expires the call is interrupted and ORA-01013 is raised.</summary>
+    /// <summary>
+    /// Timeout in seconds (0 = no timeout, the default as in ODP.NET) for the
+    /// execution and for each later round trip that fetches rows or LOB data.
+    /// When it expires the call is interrupted and ORA-01013 is raised.
+    /// </summary>
     public override int CommandTimeout
     {
         get => _commandTimeout;
@@ -73,16 +78,41 @@ public sealed class SharpOraCommand : DbCommand
     public bool BindByName { get; set; } = true;
 
     /// <summary>
-    /// Number of rows fetched per round trip (default 100). Note: unlike
-    /// ODP.NET's FetchSize, this is a row count, not a byte count.
+    /// Number of rows fetched per round trip. When it is not set, the first
+    /// round trip fetches 100 rows and the following ones progressively more
+    /// (up to 5000 rows or about 1 MB); queries with LOB columns or a FOR UPDATE
+    /// clause always use 100. When it is set, every round trip uses exactly
+    /// this number. Note: unlike ODP.NET's FetchSize, this is a row count, not
+    /// a byte count.
     /// </summary>
     public int FetchSize
     {
-        get => _fetchSize;
+        get => _fetchSize > 0 ? _fetchSize : CursorState.DefaultFetchSize;
         set
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(value, 1);
             _fetchSize = value;
+        }
+    }
+
+    /// <summary>
+    /// Array binding: when greater than 0, an INSERT, UPDATE, DELETE or MERGE
+    /// statement is executed this many times in a single round trip. The value
+    /// of every parameter must then be an array with at least this many
+    /// elements (null or <see cref="DBNull"/> elements are NULL); the n-th
+    /// execution uses the n-th elements. The number of affected rows is the
+    /// total. Execution stops at the first error; outside a transaction
+    /// everything is then rolled back. <see cref="SharpOraException.Offset"/>
+    /// is the number of rows processed before the error: for an INSERT, the
+    /// index of the failing element. Only input parameters are supported.
+    /// </summary>
+    public int ArrayBindCount
+    {
+        get => _arrayBindCount;
+        set
+        {
+            ArgumentOutOfRangeException.ThrowIfNegative(value);
+            _arrayBindCount = value;
         }
     }
 
@@ -140,12 +170,11 @@ public sealed class SharpOraCommand : DbCommand
     {
     }
 
-    /// <summary>Interrupts the call currently running on the command's connection (it fails with ORA-01013).</summary>
-    public override void Cancel()
-    {
-        if (_connection is { State: ConnectionState.Open } conn)
-            conn.Session.SendBreak();
-    }
+    /// <summary>
+    /// Interrupts this command if it is running: the call in progress fails with
+    /// ORA-01013. Does nothing otherwise. Can be called from any thread.
+    /// </summary>
+    public override void Cancel() => _connection?.CurrentSession?.SendBreak(owner: this);
 
     // ------------------------------------------------------------------
     // execution entry points
@@ -182,7 +211,7 @@ public sealed class SharpOraCommand : DbCommand
         try
         {
             if (reader.FieldCount > 0 && (async ? await reader.ReadAsync(cancellationToken).ConfigureAwait(false) : reader.Read()))
-                return reader.GetValue(0);
+                return await reader.GetValueAsync(0, async, cancellationToken).ConfigureAwait(false);
             return null;
         }
         finally
@@ -245,7 +274,7 @@ public sealed class SharpOraCommand : DbCommand
         int start = 0;
         if (ordered.Count > 0 && ordered[0].Direction == ParameterDirection.ReturnValue)
         {
-            sb.Append(':').Append(BindByName ? BindPlaceholder(ordered[0]) : "1").Append(" := ");
+            sb.Append(':').Append(BindPlaceholder(ordered[0], 0)).Append(" := ");
             start = 1;
         }
         sb.Append(_commandText).Append('(');
@@ -254,19 +283,10 @@ public sealed class SharpOraCommand : DbCommand
             var p = ordered[i];
             if (i > start)
                 sb.Append(", ");
-            if (BindByName)
-            {
-                sb.Append(p.NormalizedName.Contains('"') ? p.NormalizedName : QuoteIfNeeded(p.NormalizedName)).Append(" => ")
-                    .Append(':').Append(BindPlaceholder(p));
-            }
-            else
-            {
-                // Positional: numbered placeholders, so that parameters with the
-                // same (or no) name stay distinct binds (PL/SQL merges binds that
-                // share a name) and the SQL text, hence the cached cursor, only
-                // depends on the parameter count.
-                sb.Append(':').Append((i + 1).ToString(CultureInfo.InvariantCulture));
-            }
+            // a parameter without a name can only be passed by position
+            if (BindByName && p.NormalizedName.Length > 0)
+                sb.Append(QuoteIfNeeded(p.NormalizedName)).Append(" => ");
+            sb.Append(':').Append(BindPlaceholder(p, i));
         }
         sb.Append("); END;");
         return sb.ToString();
@@ -294,14 +314,24 @@ public sealed class SharpOraCommand : DbCommand
         return ordered;
     }
 
-    private static string BindPlaceholder(SharpOraParameter p)
-    {
-        var name = p.ParameterName.Trim().TrimStart(':');
-        return name.Length > 0 ? QuoteIfNeeded(p.NormalizedName) : "P" + p.GetHashCode().ToString(CultureInfo.InvariantCulture);
-    }
+    /// <summary>
+    /// The placeholder generated for a stored procedure parameter: its name, or
+    /// its position when binding by position or when it has no name. Numbers
+    /// keep parameters with the same (or no) name distinct (PL/SQL merges binds
+    /// that share a name) and do not change from one execution to the next, so
+    /// that the cached cursor is found again.
+    /// </summary>
+    private string BindPlaceholder(SharpOraParameter p, int index) =>
+        BindByName && p.NormalizedName.Length > 0
+            ? QuoteIfNeeded(p.NormalizedName)
+            : (index + 1).ToString(CultureInfo.InvariantCulture);
 
     private static string QuoteIfNeeded(string normalizedName)
     {
+        // no Oracle name contains quotes; here they would end the name and let
+        // the rest of it become part of the generated block
+        if (normalizedName.Contains('"'))
+            throw new ArgumentException($"Invalid parameter name '{normalizedName}'.");
         foreach (char c in normalizedName)
         {
             if (!(char.IsUpper(c) || char.IsDigit(c) || c is '_' or '$' or '#'))
@@ -317,36 +347,60 @@ public sealed class SharpOraCommand : DbCommand
         var session = conn.Session;
         string sql = BuildSql();
 
-        session.EnterBusy();
+        using var operation = session.BeginOperation(this, cancellationToken, _commandTimeout);
         Statement? stmt = null;
+        CursorState? cursor = null;
         bool readerOwnsStatement = false;
-        var tempLobs = new List<LobLocator>();
-        using var timeout = _commandTimeout > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(_commandTimeout)) : null;
-        using var linked = timeout is null ? null : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
-        var token = linked?.Token ?? cancellationToken;
+        List<LobLocator>? tempLobs = null;
         try
         {
-            using var registration = token.CanBeCanceled ? token.Register(static s => ((OracleSession)s!).SendBreak(), session) : default;
             stmt = session.StatementCache.Get(sql, session);
-            var cursor = new CursorState(stmt, _fetchSize);
-            var binds = BindParameters(stmt, session);
-            await CreateTempLobsAsync(session, stmt, tempLobs, async, token).ConfigureAwait(false);
+            if ((behavior & CommandBehavior.SchemaOnly) != 0)
+                return await DescribeAsync(conn, stmt, behavior, async).ConfigureAwait(false);
 
+            CheckArrayBind(stmt);
+            cursor = new CursorState(session, stmt, _fetchSize, singleRow: (behavior & CommandBehavior.SingleRow) != 0);
+            var binds = BindParameters(stmt, session);
+            if (HasLobValues(stmt))
+                await CreateTempLobsAsync(session, stmt, tempLobs = [], async).ConfigureAwait(false);
+
+            bool autoCommit = conn.Transaction is null && !SuppressAutoCommit && !stmt.IsQuery;
             var message = new ExecuteMessage(session, cursor)
             {
-                AutoCommit = conn.Transaction is null && !SuppressAutoCommit && !stmt.IsQuery,
+                AutoCommit = autoCommit,
+                NumExecs = Math.Max(1, _arrayBindCount),
             };
             message.Preprocess();
-            await session.ProcessMessageAsync(message, async, CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await session.ProcessMessageAsync(message, async).ConfigureAwait(false);
+            }
+            catch (SharpOraException) when (_arrayBindCount > 0 && autoCommit && session is { IsOpen: true, TxnInProgress: true })
+            {
+                // the rows before the failing one have been changed but not
+                // committed: without this the next statement would commit them
+                await session.RollbackAsync(async).ConfigureAwait(false);
+                throw;
+            }
             if (message.Resend)
-                await session.ProcessMessageAsync(message, async, CancellationToken.None).ConfigureAwait(false);
+            {
+                MessageWithData.CheckFetchTypes(stmt);
+                await session.ProcessMessageAsync(message, async).ConfigureAwait(false);
+            }
 
-            await ApplyOutParametersAsync(session, stmt, binds, async, token).ConfigureAwait(false);
+            await ApplyOutParametersAsync(session, binds, async).ConfigureAwait(false);
 
             SharpOraDataReader reader;
             if (stmt.IsQuery && stmt.FetchVars is not null)
             {
-                reader = new SharpOraDataReader(conn, this, cursor, behavior, ownsStatement: true, recordsAffected: -1);
+                reader = new SharpOraDataReader(conn, this, cursor, behavior, ownsStatement: true);
+                readerOwnsStatement = true;
+                conn.OpenReader = reader;
+            }
+            else if (cursor.ImplicitResults is { Count: > 0 } results)
+            {
+                // PL/SQL returned result sets with DBMS_SQL.RETURN_RESULT
+                reader = new SharpOraDataReader(conn, this, results, stmt, behavior);
                 readerOwnsStatement = true;
                 conn.OpenReader = reader;
             }
@@ -357,29 +411,61 @@ public sealed class SharpOraCommand : DbCommand
             }
             return reader;
         }
-        catch (SharpOraException e) when (e.Number == 1013 && token.IsCancellationRequested)
+        catch (SharpOraException e) when (operation.Translate(e) is { } translated)
         {
-            if (cancellationToken.IsCancellationRequested)
-                throw new OperationCanceledException("The command was cancelled.", e, cancellationToken);
-            throw new SharpOraException($"ORA-01013: The command timed out after {_commandTimeout} seconds.", 1013, e);
+            throw translated;
         }
         finally
         {
-            foreach (var lob in tempLobs)
+            foreach (var lob in tempLobs ?? [])
                 LobOperations.FreeTemp(session, lob);
-            if (stmt is not null && !readerOwnsStatement)
-                session.StatementCache.Return(stmt, session);
-            session.ExitBusy();
+            if (!readerOwnsStatement)
+            {
+                cursor?.ReleaseRows();
+                if (stmt is not null)
+                    session.StatementCache.Return(stmt, session);
+            }
         }
+    }
+
+    /// <summary>
+    /// <see cref="CommandBehavior.SchemaOnly"/>: a query is parsed and described
+    /// but not executed (its parameters are not needed); any other statement is
+    /// not sent at all.
+    /// </summary>
+    private async ValueTask<SharpOraDataReader> DescribeAsync(SharpOraConnection conn, Statement stmt, CommandBehavior behavior, bool async)
+    {
+        if (!stmt.IsQuery)
+            return SharpOraDataReader.Empty(conn, this, behavior, recordsAffected: -1);
+        var session = conn.Session;
+        StatementCache.ClearCursor(stmt, session); // the table may have changed since the last execution
+        var cursor = new CursorState(session, stmt, _fetchSize);
+        await session.ProcessMessageAsync(new ExecuteMessage(session, cursor) { ParseOnly = true }, async).ConfigureAwait(false);
+        cursor.ReleaseRows();
+        var columns = stmt.FetchVars ?? [];
+        // the next execution starts afresh
+        StatementCache.ClearCursor(stmt, session);
+        return SharpOraDataReader.Schema(conn, this, columns, behavior);
+    }
+
+    private void CheckArrayBind(Statement stmt)
+    {
+        if (_arrayBindCount == 0)
+            return;
+        if (!stmt.IsDml || stmt.IsReturning)
+            throw new NotSupportedException("ArrayBindCount can only be used with INSERT, UPDATE, DELETE and MERGE statements without a RETURNING clause.");
+        if (stmt.Binds.Count == 0)
+            throw new InvalidOperationException("ArrayBindCount is set but the statement has no bind variables.");
     }
 
     /// <summary>Matches parameters to the bind variables of the statement.</summary>
     private List<(SharpOraParameter Parameter, BindVar Var)> BindParameters(Statement stmt, OracleSession session)
     {
-        var result = new List<(SharpOraParameter, BindVar)>();
-        foreach (var (p, infos) in MatchParameters(stmt))
+        var matches = MatchParameters(stmt);
+        var result = new List<(SharpOraParameter, BindVar)>(matches.Count);
+        foreach (var (p, infos) in matches)
         {
-            var v = p.CreateBindVar(stmt.IsPlsql);
+            var v = p.CreateBindVar(stmt.IsPlsql, session, _arrayBindCount);
             CheckNChar(v, session);
             foreach (var info in infos)
                 SetVar(stmt, info, v, session);
@@ -403,12 +489,22 @@ public sealed class SharpOraCommand : DbCommand
 
         if (BindByName)
         {
-            var byName = new Dictionary<string, SharpOraParameter>(StringComparer.Ordinal);
-            foreach (var p in Parameters.Items)
-                byName.TryAdd(p.NormalizedName, p);
-            foreach (var name in stmt.BindNames)
+            var items = CommandType == CommandType.StoredProcedure ? OrderedParameters() : Parameters.Items;
+            for (int i = 0; i < stmt.BindNames.Count; i++)
             {
-                if (!byName.TryGetValue(name, out var p))
+                var name = stmt.BindNames[i];
+                // most often parameters are added in the order of the statement
+                var p = i < items.Count && HasPlaceholder(items[i], i, name) ? items[i] : null;
+                for (int j = 0; j < items.Count && !(p is not null && j >= i); j++)
+                {
+                    // with a repeated parameter name the first one wins
+                    if (HasPlaceholder(items[j], j, name))
+                    {
+                        p = items[j];
+                        break;
+                    }
+                }
+                if (p is null)
                     throw new SharpOraException($"ORA-01008: not all variables bound (no parameter for bind variable :{name}).", 1008);
                 result.Add((p, stmt.BindsByName[name]));
             }
@@ -425,6 +521,12 @@ public sealed class SharpOraCommand : DbCommand
         }
         return result;
     }
+
+    /// <summary>True when the parameter goes with the placeholder name (see <see cref="BindPlaceholder"/> for parameters without a name).</summary>
+    private bool HasPlaceholder(SharpOraParameter p, int index, string name) =>
+        p.NormalizedName.Length > 0
+            ? string.Equals(p.NormalizedName, name, StringComparison.Ordinal)
+            : CommandType == CommandType.StoredProcedure && string.Equals((index + 1).ToString(CultureInfo.InvariantCulture), name, StringComparison.Ordinal);
 
     private static void CheckNChar(BindVar v, OracleSession session)
     {
@@ -445,6 +547,12 @@ public sealed class SharpOraCommand : DbCommand
             // bind changes type the statement must be parsed again.
             StatementCache.ClearCursor(stmt, session);
         }
+        if (info.HasMetadata && !info.IsLong && !v.IsOutput && info.OraType == m.OraType && info.CsForm == m.CsForm && info.BufferSize > m.BufferSize)
+        {
+            // the value fits in what has already been declared
+            m.MaxSize = info.MaxSize;
+            m.BufferSize = info.BufferSize;
+        }
         if (!info.HasMetadata || info.OraType != m.OraType || info.CsForm != m.CsForm
             || info.MaxSize != m.MaxSize || info.BufferSize != m.BufferSize)
         {
@@ -459,25 +567,40 @@ public sealed class SharpOraCommand : DbCommand
         info.Var = v;
     }
 
-    private static async ValueTask CreateTempLobsAsync(OracleSession session, Statement stmt, List<LobLocator> tempLobs, bool async, CancellationToken cancellationToken)
+    private static bool HasLobValues(Statement stmt)
     {
-        var done = new HashSet<BindVar>(ReferenceEqualityComparer.Instance);
+        foreach (var info in stmt.Binds)
+        {
+            if (info.Var is { Metadata.OraType: OraType.Clob or OraType.Blob } v && (v.Value is not null || v.Values is not null))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Replaces LOB values with temporary LOBs (a variable bound twice is converted once).</summary>
+    private static async ValueTask CreateTempLobsAsync(OracleSession session, Statement stmt, List<LobLocator> tempLobs, bool async)
+    {
         foreach (var info in stmt.Binds)
         {
             var v = info.Var!;
-            if (!done.Add(v))
+            if (v.Metadata.OraType is not (OraType.Clob or OraType.Blob))
                 continue;
-            if (v.Metadata.OraType is OraType.Clob or OraType.Blob && v.Value is not null and not LobLocator)
-            {
-                var lob = await LobOperations.CreateTempWithValueAsync(session, v.Metadata.OraType, v.Metadata.CsForm, v.Value, async, cancellationToken).ConfigureAwait(false);
-                tempLobs.Add(lob);
-                v.Value = lob;
-            }
+            v.Value = await ConvertAsync(v.Metadata, v.Value).ConfigureAwait(false);
+            for (int i = 0; i < v.Values?.Length; i++)
+                v.Values[i] = await ConvertAsync(v.Metadata, v.Values[i]).ConfigureAwait(false);
+        }
+
+        async ValueTask<object?> ConvertAsync(ColumnMetadata m, object? value)
+        {
+            if (value is null or LobLocator)
+                return value;
+            var lob = await LobOperations.CreateTempWithValueAsync(session, m.OraType, m.CsForm, value, async).ConfigureAwait(false);
+            tempLobs.Add(lob);
+            return lob;
         }
     }
 
-    private async ValueTask ApplyOutParametersAsync(OracleSession session, Statement stmt, List<(SharpOraParameter Parameter, BindVar Var)> binds,
-        bool async, CancellationToken cancellationToken)
+    private async ValueTask ApplyOutParametersAsync(OracleSession session, List<(SharpOraParameter Parameter, BindVar Var)> binds, bool async)
     {
         foreach (var (p, v) in binds)
         {
@@ -493,7 +616,7 @@ public sealed class SharpOraCommand : DbCommand
                 // DML RETURNING: one value per affected row
                 var values = new object?[list.Count];
                 for (int i = 0; i < list.Count; i++)
-                    values[i] = await ConvertOutValueAsync(session, p, v, list[i], async, cancellationToken).ConfigureAwait(false);
+                    values[i] = await ConvertOutValueAsync(session, p, v, list[i], async).ConfigureAwait(false);
                 p.Value = values.Length switch
                 {
                     0 => DBNull.Value,
@@ -503,27 +626,28 @@ public sealed class SharpOraCommand : DbCommand
             }
             else
             {
-                p.Value = await ConvertOutValueAsync(session, p, v, v.OutValue, async, cancellationToken).ConfigureAwait(false);
+                p.Value = await ConvertOutValueAsync(session, p, v, v.OutValue, async).ConfigureAwait(false);
             }
         }
-        _ = stmt;
     }
 
-    private async ValueTask<object?> ConvertOutValueAsync(OracleSession session, SharpOraParameter p, BindVar v, object? outValue,
-        bool async, CancellationToken cancellationToken)
+    private async ValueTask<object?> ConvertOutValueAsync(OracleSession session, SharpOraParameter p, BindVar v, object? outValue, bool async)
     {
         switch (outValue)
         {
             case null:
                 return DBNull.Value;
             case CursorState child:
-                return new SharpOraDataReader(_connection!, this, child, CommandBehavior.Default, ownsStatement: false, recordsAffected: -1, isRefCursor: true);
+                return new SharpOraDataReader(_connection!, this, child, CommandBehavior.Default, ownsStatement: false, closesCursor: true);
             case LobLocator lob:
-            {
-                var value = await LobOperations.ReadAllAsync(session, lob, async, cancellationToken).ConfigureAwait(false);
-                LobOperations.FreeTemp(session, lob);
-                return value;
-            }
+                try
+                {
+                    return await LobOperations.ReadAllAsync(session, lob, async).ConfigureAwait(false);
+                }
+                finally
+                {
+                    LobOperations.FreeTemp(session, lob);
+                }
             case string s:
                 return s;
             case byte[] raw:
@@ -565,7 +689,8 @@ public sealed class SharpOraCommand : DbCommand
             CommandType = CommandType,
             CommandTimeout = CommandTimeout,
             BindByName = BindByName,
-            FetchSize = FetchSize,
+            _fetchSize = _fetchSize,
+            ArrayBindCount = ArrayBindCount,
         };
         foreach (var p in Parameters.Items)
             clone.Parameters.Add(p.Clone());

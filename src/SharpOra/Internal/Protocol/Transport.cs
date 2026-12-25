@@ -5,6 +5,7 @@
 
 using System.Buffers.Binary;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 
 namespace SharpOra.Internal.Protocol;
 
@@ -17,8 +18,16 @@ internal sealed class Packet
         Length = length;
     }
 
-    public byte[] Buffer { get; }
-    public int Length { get; }
+    public byte[] Buffer { get; private set; }
+    public int Length { get; private set; }
+
+    /// <summary>Prepares a recycled packet for new content.</summary>
+    public void Resize(int length)
+    {
+        if (Buffer.Length < length)
+            Buffer = new byte[length];
+        Length = length;
+    }
     public byte Type => Buffer[4];
     public byte Flags => Buffer[5];
 
@@ -26,6 +35,25 @@ internal sealed class Packet
     public ushort DataFlags => Length >= TnsConst.DataPacketHeaderSize
         ? BinaryPrimitives.ReadUInt16BigEndian(Buffer.AsSpan(TnsConst.PacketHeaderSize))
         : (ushort)0;
+
+    /// <summary>
+    /// True when a response ends with this packet (packet.pyx
+    /// has_end_of_response); only meaningful when the server supports the end
+    /// of response marker. A renegotiation request comes without a marker.
+    /// </summary>
+    public bool HasEndOfResponse
+    {
+        get
+        {
+            if ((DataFlags & (TnsConst.DataFlagsEndOfResponse | TnsConst.DataFlagsEof)) != 0)
+                return true;
+            if (Length < TnsConst.DataPacketHeaderSize + 1)
+                return false;
+            byte messageType = Buffer[TnsConst.DataPacketHeaderSize];
+            return messageType == MessageType.Renegotiate
+                || (messageType == MessageType.EndOfResponse && Length == TnsConst.DataPacketHeaderSize + 1);
+        }
+    }
 }
 
 /// <summary>
@@ -47,6 +75,17 @@ internal sealed class Transport : IDisposable
     private byte[] _recv = new byte[64 * 1024];
     private int _recvStart;
     private int _recvEnd;
+
+    // packets given back by the reader, to be filled again
+    private readonly Stack<Packet> _freePackets = new();
+    private const int MaxFreePackets = 128;
+    private const int MaxPacketSize = 16 * 1024 * 1024;
+
+    // logon: everything must be finished by the deadline
+    private long _deadline;
+    private TimeSpan _handshakeTimeout;
+    private CancellationTokenSource? _handshakeCancellation;
+    private CancellationToken _handshakeUserToken;
 
     /// <summary>
     /// After the ACCEPT packet of a 12.1+ server the packet length is a 32-bit
@@ -127,12 +166,40 @@ internal sealed class Transport : IDisposable
         _socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 10);
     }
 
-    /// <summary>Receive timeout for synchronous reads (0 = infinite).</summary>
-    public void SetReceiveTimeout(int milliseconds)
+    /// <summary>
+    /// Limits the time taken by all the reads until the returned object is
+    /// disposed. Asynchronous reads are also cancelled by the token.
+    /// </summary>
+    public Handshake BeginHandshake(TimeSpan timeout, bool async, CancellationToken cancellationToken)
     {
-        if (_socket is not null)
-            _socket.ReceiveTimeout = milliseconds;
+        _deadline = Environment.TickCount64 + Math.Max(1, (long)timeout.TotalMilliseconds);
+        _handshakeTimeout = timeout;
+        if (async)
+        {
+            _handshakeUserToken = cancellationToken;
+            _handshakeCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _handshakeCancellation.CancelAfter(timeout);
+        }
+        return new Handshake(this);
     }
+
+    private void EndHandshake()
+    {
+        _deadline = 0;
+        _handshakeUserToken = default;
+        _handshakeCancellation?.Dispose();
+        _handshakeCancellation = null;
+        if (_socket is { } socket)
+            socket.ReceiveTimeout = 0;
+    }
+
+    internal readonly struct Handshake(Transport transport) : IDisposable
+    {
+        public void Dispose() => transport.EndHandshake();
+    }
+
+    private TimeoutException HandshakeTimedOut(Exception? inner = null) =>
+        new($"Timed out waiting for the database to complete the logon after {_handshakeTimeout.TotalSeconds:0.#} seconds.", inner);
 
     private Socket Socket => _socket ?? throw new SharpOraException("The connection to the database is closed.", SharpOraException.ErrorConnectionClosed);
 
@@ -146,24 +213,52 @@ internal sealed class Transport : IDisposable
             int size = FullPacketSize
                 ? (int)BinaryPrimitives.ReadUInt32BigEndian(header)
                 : BinaryPrimitives.ReadUInt16BigEndian(header);
-            if (size < TnsConst.PacketHeaderSize)
+            // an SDU is at most 2 MB: anything much larger is not a packet
+            if (size is < TnsConst.PacketHeaderSize or > MaxPacketSize)
                 throw new SharpOraException($"Invalid packet length {size} received from the server.", SharpOraException.ErrorProtocol);
             if (available >= size)
             {
-                var buffer = new byte[size];
-                _recv.AsSpan(_recvStart, size).CopyTo(buffer);
+                packet = RentPacket(size);
+                _recv.AsSpan(_recvStart, size).CopyTo(packet.Buffer);
                 _recvStart += size;
                 if (_recvStart == _recvEnd)
                     _recvStart = _recvEnd = 0;
-                packet = new Packet(buffer, size);
                 if (DebugPackets)
-                    Dump("Receiving packet", buffer);
+                    Dump("Receiving packet", packet.Buffer.AsSpan(0, size));
                 return true;
             }
             EnsureCapacity(size);
         }
         packet = null!;
         return false;
+    }
+
+    private Packet RentPacket(int size)
+    {
+        if (!_freePackets.TryPop(out var packet))
+            return new Packet(new byte[Math.Max(size, 8192)], size);
+        packet.Resize(size);
+        return packet;
+    }
+
+    /// <summary>Gives back a packet whose content is not needed any more.</summary>
+    public void ReturnPacket(Packet packet)
+    {
+        if (_freePackets.Count < MaxFreePackets)
+            _freePackets.Push(packet);
+    }
+
+    /// <summary>Releases memory that is only useful while large responses are being read.</summary>
+    public void Trim()
+    {
+        while (_freePackets.Count > 4)
+            _freePackets.Pop();
+        _freePackets.TrimExcess();
+        if (_recv.Length > 64 * 1024 && _recvStart == _recvEnd)
+        {
+            _recv = new byte[64 * 1024];
+            _recvStart = _recvEnd = 0;
+        }
     }
 
     private void EnsureCapacity(int packetSize)
@@ -182,20 +277,18 @@ internal sealed class Transport : IDisposable
 
     private void PrepareReceive()
     {
-        if (_recvEnd == _recv.Length)
+        // complete packets have been extracted: what is left is the beginning
+        // of one. Move it before the free space gets small, or the next
+        // receives would only get a few bytes each.
+        if (_recvStart > 0 && _recv.Length - _recvEnd < _recv.Length / 4)
         {
-            if (_recvStart > 0)
-            {
-                int len = _recvEnd - _recvStart;
-                Buffer.BlockCopy(_recv, _recvStart, _recv, 0, len);
-                _recvStart = 0;
-                _recvEnd = len;
-            }
-            else
-            {
-                Array.Resize(ref _recv, _recv.Length * 2);
-            }
+            int len = _recvEnd - _recvStart;
+            Buffer.BlockCopy(_recv, _recvStart, _recv, 0, len);
+            _recvStart = 0;
+            _recvEnd = len;
         }
+        if (_recvEnd == _recv.Length)
+            Array.Resize(ref _recv, _recv.Length * 2);
     }
 
     public Packet ReadPacket()
@@ -208,11 +301,18 @@ internal sealed class Transport : IDisposable
             int n;
             try
             {
+                if (_deadline != 0)
+                {
+                    long remaining = _deadline - Environment.TickCount64;
+                    if (remaining <= 0)
+                        throw HandshakeTimedOut();
+                    Socket.ReceiveTimeout = (int)Math.Min(remaining, int.MaxValue);
+                }
                 n = Socket.Receive(_recv, _recvEnd, _recv.Length - _recvEnd, SocketFlags.None);
             }
-            catch (SocketException e) when (e.SocketErrorCode == SocketError.TimedOut)
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.TimedOut or SocketError.WouldBlock && _deadline != 0)
             {
-                throw new TimeoutException("Timed out waiting for the database to respond.", e);
+                throw HandshakeTimedOut(e);
             }
             catch (Exception e) when (e is SocketException or ObjectDisposedException)
             {
@@ -228,6 +328,7 @@ internal sealed class Transport : IDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<Packet> ReadPacketAsync(CancellationToken cancellationToken)
     {
         while (true)
@@ -238,11 +339,14 @@ internal sealed class Transport : IDisposable
             int n;
             try
             {
-                n = await Socket.ReceiveAsync(_recv.AsMemory(_recvEnd), SocketFlags.None, cancellationToken).ConfigureAwait(false);
+                n = await Socket.ReceiveAsync(_recv.AsMemory(_recvEnd), SocketFlags.None, _handshakeCancellation?.Token ?? cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException e)
             {
-                throw;
+                if (_handshakeCancellation is null)
+                    throw;
+                _handshakeUserToken.ThrowIfCancellationRequested();
+                throw HandshakeTimedOut(e);
             }
             catch (Exception e) when (e is SocketException or ObjectDisposedException)
             {
@@ -270,7 +374,8 @@ internal sealed class Transport : IDisposable
         while (socket is not null && socket.Available > 0)
         {
             PrepareReceive();
-            int n = socket.Receive(_recv, _recvEnd, Math.Min(socket.Available, _recv.Length - _recvEnd), SocketFlags.None);
+            // returns at once: there is something to read
+            int n = socket.Receive(_recv, _recvEnd, _recv.Length - _recvEnd, SocketFlags.None);
             if (n <= 0)
                 break;
             _recvEnd += n;
@@ -279,6 +384,12 @@ internal sealed class Transport : IDisposable
         }
         return false;
     }
+
+    /// <summary>
+    /// True when a read would not block: there is data, or the other side has
+    /// closed the connection.
+    /// </summary>
+    public bool HasDataReady => _recvEnd > _recvStart || (_socket?.Poll(0, SelectMode.SelectRead) ?? true);
 
     public void Write(ReadOnlySpan<byte> data)
     {
@@ -354,6 +465,12 @@ internal sealed class Transport : IDisposable
         }
         Console.Error.Write(sb.ToString());
     }
+
+    /// <summary>
+    /// Closes the socket from another thread: the read or write in progress
+    /// fails and its caller then disposes the transport.
+    /// </summary>
+    public void Abort() => _socket?.Dispose();
 
     public void Dispose()
     {

@@ -63,7 +63,7 @@ public sealed class SharpOraException : DbException
     public int Offset { get; }
 
     /// <summary>True when the error means the session or connection is no longer usable.</summary>
-    public bool IsSessionDead => Number == ErrorConnectionClosed || SessionDeadCodes.Contains(Number);
+    public bool IsSessionDead => Number is ErrorConnectionClosed or ErrorCallTimeout || SessionDeadCodes.Contains(Number);
 
     /// <inheritdoc />
     public override bool IsTransient => IsSessionDead || Number == ErrorConnectionFailed

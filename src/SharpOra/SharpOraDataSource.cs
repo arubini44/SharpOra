@@ -10,25 +10,24 @@ namespace SharpOra;
 /// </summary>
 public sealed class SharpOraDataSource : DbDataSource
 {
-    private readonly string _connectionString;
-    private readonly SharpOraConnectionStringBuilder _settings;
-    private ConnectionPool? _pool;
+    private readonly ConnectionSettings _settings;
+    private readonly Lazy<ConnectionPool>? _pool;
 
     /// <summary>Creates a data source for the given connection string.</summary>
     public SharpOraDataSource(string connectionString)
     {
         ArgumentNullException.ThrowIfNull(connectionString);
-        _connectionString = connectionString;
-        _settings = new SharpOraConnectionStringBuilder(connectionString);
+        _settings = new ConnectionSettings(connectionString);
+        if (_settings.Pooling)
+            _pool = new Lazy<ConnectionPool>(() => new ConnectionPool(_settings));
     }
 
     /// <summary>The connection string (password removed unless Persist Security Info is set).</summary>
-    public override string ConnectionString =>
-        _settings.PersistSecurityInfo ? _connectionString : _settings.ConnectionStringWithoutPassword();
+    public override string ConnectionString => _settings.PublicConnectionString;
 
-    internal ConnectionPool? Pool => _settings.Pooling ? _pool ??= ConnectionPool.CreateUnregistered(_settings) : null;
+    internal ConnectionPool? Pool => _pool?.Value;
 
-    internal string FullConnectionString => _connectionString;
+    internal ConnectionSettings Settings => _settings;
 
     /// <summary>Creates a new (closed) connection.</summary>
     public new SharpOraConnection CreateConnection() => (SharpOraConnection)CreateDbConnection();
@@ -47,14 +46,20 @@ public sealed class SharpOraDataSource : DbDataSource
     protected override void Dispose(bool disposing)
     {
         if (disposing)
-            _pool?.Dispose();
+            DisposePool();
         base.Dispose(disposing);
+    }
+
+    private void DisposePool()
+    {
+        if (_pool is { IsValueCreated: true })
+            _pool.Value.Dispose();
     }
 
     /// <inheritdoc />
     protected override ValueTask DisposeAsyncCore()
     {
-        _pool?.Dispose();
+        DisposePool();
         return base.DisposeAsyncCore();
     }
 }

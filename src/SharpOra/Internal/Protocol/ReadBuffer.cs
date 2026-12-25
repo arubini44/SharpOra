@@ -44,8 +44,24 @@ internal sealed class ReadBuffer
     private int _size;
     private int _savedPacketIndex;
     private int _savedPos;
+    private int _responseEnd;    // number of queued packets up to the last one known to end a response
     private byte[] _scratch = new byte[256];
     private byte[] _chunkBuffer = new byte[1024];
+    private ChunkedRead _chunkedRead;
+
+    /// <summary>
+    /// Progress of a chunked value that needs packets not received yet: when it
+    /// is parsed again after a receive, reading goes on from here instead of
+    /// copying everything again (a large LOB read spans hundreds of packets).
+    /// </summary>
+    private struct ChunkedRead
+    {
+        public bool IsPending;
+        public int StartPacket, StartPos;   // where the value begins
+        public int Packet, Pos;             // where reading stopped
+        public int Total;                   // bytes already in _chunkBuffer
+        public int Remaining;               // bytes still missing from the current chunk
+    }
 
     public ReadBuffer(Transport transport, Capabilities caps)
     {
@@ -70,13 +86,8 @@ internal sealed class ReadBuffer
     /// <summary>Discards all packets: called before a new request is sent.</summary>
     public void Reset()
     {
-        _packets.Clear();
-        _nextPacketIndex = 0;
-        _savedPacketIndex = 0;
-        _savedPos = 0;
-        _current = null;
-        _data = [];
-        _pos = _size = 0;
+        ReleasePackets(_packets.Count);
+        ClearPosition();
     }
 
     /// <summary>
@@ -88,7 +99,12 @@ internal sealed class ReadBuffer
     /// </summary>
     public void DiscardReadPackets()
     {
-        _packets.RemoveRange(0, _nextPacketIndex);
+        ReleasePackets(_nextPacketIndex);
+        ClearPosition();
+    }
+
+    private void ClearPosition()
+    {
         _nextPacketIndex = 0;
         _savedPacketIndex = 0;
         _savedPos = 0;
@@ -96,6 +112,33 @@ internal sealed class ReadBuffer
         _data = [];
         _pos = _size = 0;
     }
+
+    /// <summary>Gives the first packets back to the transport: nothing refers to them any more.</summary>
+    private void ReleasePackets(int count)
+    {
+        if (count <= 0)
+            return;
+        for (int i = 0; i < count; i++)
+            _transport.ReturnPacket(_packets[i]);
+        _packets.RemoveRange(0, count);
+        _nextPacketIndex = Math.Max(0, _nextPacketIndex - count);
+        _savedPacketIndex = Math.Max(0, _savedPacketIndex - count);
+        _responseEnd = Math.Max(0, _responseEnd - count);
+        _chunkedRead.IsPending = false;
+    }
+
+    /// <summary>Releases memory that is only useful while large responses are being read.</summary>
+    public void Trim()
+    {
+        Reset();
+        if (_scratch.Length > MaxIdleBuffer)
+            _scratch = new byte[256];
+        if (_chunkBuffer.Length > MaxIdleBuffer)
+            _chunkBuffer = new byte[1024];
+        _transport.Trim();
+    }
+
+    private const int MaxIdleBuffer = 64 * 1024;
 
     public bool HasUnreadPackets => _nextPacketIndex < _packets.Count;
 
@@ -112,10 +155,13 @@ internal sealed class ReadBuffer
         if (packet.Type == PacketType.Control)
         {
             ProcessControlPacket(packet);
+            _transport.ReturnPacket(packet);
             CheckConnected();
             return;
         }
         _packets.Add(packet);
+        if (packet.Type != PacketType.Data || packet.HasEndOfResponse)
+            _responseEnd = _packets.Count;
     }
 
     private void ProcessControlPacket(Packet packet)
@@ -164,12 +210,14 @@ internal sealed class ReadBuffer
             AddPacket(more);
     }
 
-    public ValueTask ReceivePacketAsync(bool async, CancellationToken cancellationToken)
+    /// <summary>
+    /// Awaits all the packets of a response (or a packet that interrupts it,
+    /// such as a marker). Only for servers that mark the end of a response.
+    /// </summary>
+    public async ValueTask ReceiveResponseAsync()
     {
-        if (async)
-            return ReceivePacketAsync(cancellationToken);
-        ReceivePacket();
-        return default;
+        while (_responseEnd <= _nextPacketIndex)
+            await ReceivePacketAsync(CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -181,6 +229,8 @@ internal sealed class ReadBuffer
         {
             if (IsAsync)
                 throw OutOfPacketsException.Instance;
+            // synchronous reads never go back: the packets read so far are free
+            ReleasePackets(_nextPacketIndex);
             ReceivePacket();
         }
         StartPacket();
@@ -204,20 +254,24 @@ internal sealed class ReadBuffer
 
     public void SavePoint()
     {
+        ReleasePackets(_nextPacketIndex - 1); // reading never goes back before this point
         _savedPacketIndex = _nextPacketIndex - 1;
         _savedPos = _pos;
+        _chunkedRead.IsPending = false;
     }
 
-    public void RestorePoint()
+    public void RestorePoint() => MoveTo(_savedPacketIndex, _savedPos);
+
+    private void MoveTo(int packetIndex, int pos)
     {
-        if (_savedPacketIndex != _nextPacketIndex - 1)
+        if (packetIndex != _nextPacketIndex - 1)
         {
-            _current = _packets[_savedPacketIndex];
+            _current = _packets[packetIndex];
             _data = _current.Buffer;
             _size = _current.Length;
-            _nextPacketIndex = _savedPacketIndex + 1;
+            _nextPacketIndex = packetIndex + 1;
         }
-        _pos = _savedPos;
+        _pos = pos;
     }
 
     // ------------------------------------------------------------------
@@ -230,6 +284,8 @@ internal sealed class ReadBuffer
     /// </summary>
     public ReadOnlySpan<byte> ReadRaw(int count)
     {
+        if (count == 0)
+            return default; // must not wait for another packet
         if (_pos == _size)
             MoveToNextPacket(checkMarker: true);
         if (count <= _size - _pos)
@@ -384,21 +440,53 @@ internal sealed class ReadBuffer
             value = ReadRaw(length);
             return true;
         }
-        int total = 0;
+        value = ReadChunks();
+        return true;
+    }
+
+    private ReadOnlySpan<byte> ReadChunks()
+    {
+        var read = new ChunkedRead { IsPending = true, StartPacket = _nextPacketIndex - 1, StartPos = _pos };
+        if (_chunkedRead.IsPending && _chunkedRead.StartPacket == read.StartPacket && _chunkedRead.StartPos == read.StartPos)
+        {
+            read = _chunkedRead;
+            MoveTo(read.Packet, read.Pos);
+        }
+        // reading another chunked value overwrites the buffer: whatever was
+        // pending is lost and will be read again from its beginning
+        _chunkedRead.IsPending = false;
+
         while (true)
         {
-            uint chunk = ReadUB4();
-            if (chunk == 0)
-                break;
-            if ((long)total + chunk > Array.MaxLength)
-                throw new SharpOraException("Value received from the database is too large.", SharpOraException.ErrorProtocol);
-            if (_chunkBuffer.Length < total + (int)chunk)
-                Array.Resize(ref _chunkBuffer, (int)Math.Min(Array.MaxLength, Math.Max((long)total + chunk, (long)_chunkBuffer.Length * 2)));
-            ReadRawInto(_chunkBuffer.AsSpan(total, (int)chunk));
-            total += (int)chunk;
+            if (IsAsync)
+            {
+                read.Packet = _nextPacketIndex - 1;
+                read.Pos = _pos;
+                _chunkedRead = read;
+            }
+            if (read.Remaining == 0)
+            {
+                uint chunk = ReadUB4();
+                if (chunk == 0)
+                    break;
+                if ((long)read.Total + chunk > Array.MaxLength)
+                    throw new SharpOraException("Value received from the database is too large.", SharpOraException.ErrorProtocol);
+                int needed = read.Total + (int)chunk;
+                if (_chunkBuffer.Length < needed)
+                    Array.Resize(ref _chunkBuffer, (int)Math.Min(Array.MaxLength, Math.Max(needed, (long)_chunkBuffer.Length * 2)));
+                read.Remaining = (int)chunk;
+                continue;
+            }
+            if (_pos == _size)
+                MoveToNextPacket(checkMarker: true);
+            int n = Math.Min(read.Remaining, _size - _pos);
+            _data.AsSpan(_pos, n).CopyTo(_chunkBuffer.AsSpan(read.Total));
+            _pos += n;
+            read.Total += n;
+            read.Remaining -= n;
         }
-        value = new ReadOnlySpan<byte>(_chunkBuffer, 0, total);
-        return true;
+        _chunkedRead.IsPending = false;
+        return new ReadOnlySpan<byte>(_chunkBuffer, 0, read.Total);
     }
 
     public byte[]? ReadBytes() => ReadBytesSpan(out var span) ? span.ToArray() : null;

@@ -202,7 +202,7 @@ public sealed class SharpOraConnectionStringBuilder : DbConnectionStringBuilder
         set => this[MaxPoolSizeKey] = value;
     }
 
-    /// <summary>Seconds to wait for a connection (TCP connect, or a free pooled connection). Default 15.</summary>
+    /// <summary>Seconds to wait for a connection (TCP connect and logon, or a free pooled connection). Default 15.</summary>
     public int ConnectionTimeout
     {
         get => GetInt(ConnectionTimeoutKey, 15);

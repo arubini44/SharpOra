@@ -51,18 +51,18 @@ public sealed class SharpOraTransaction : DbTransaction
         if (conn.State != ConnectionState.Open)
             throw new InvalidOperationException("The connection is not open.");
         conn.CheckNoOpenReader();
+        // Once sent, a commit is not interrupted: its outcome would be unknown.
+        // A rollback always goes through, even with a token that is already
+        // cancelled: that may well be the reason for it.
+        if (commit)
+            cancellationToken.ThrowIfCancellationRequested();
         var session = conn.Session;
-        session.EnterBusy();
-        try
+        using (session.BeginOperation(this))
         {
             if (commit)
-                await session.CommitAsync(async, cancellationToken).ConfigureAwait(false);
+                await session.CommitAsync(async).ConfigureAwait(false);
             else
-                await session.RollbackAsync(async, cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            session.ExitBusy();
+                await session.RollbackAsync(async).ConfigureAwait(false);
         }
         Complete();
     }

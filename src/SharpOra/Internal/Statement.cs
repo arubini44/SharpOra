@@ -45,6 +45,9 @@ internal sealed class Statement
     public bool IsDml;
     public bool IsDdl;
     public bool IsReturning;
+
+    /// <summary>A query that probably has a FOR UPDATE clause (it contains the word UPDATE).</summary>
+    public bool IsForUpdate;
     public List<BindInfo> Binds = [];
     public Dictionary<string, List<BindInfo>> BindsByName = new(StringComparer.Ordinal);
 
@@ -84,6 +87,7 @@ internal sealed class Statement
             IsDml = IsDml,
             IsDdl = IsDdl,
             IsReturning = IsReturning,
+            IsForUpdate = IsForUpdate,
         };
         foreach (var b in Binds)
             copy.Register(b.Copy());
@@ -201,6 +205,10 @@ internal sealed class SqlParser(string sql)
                     if (_sql.AsSpan(alphaStartPos, 9).Equals("RETURNING", StringComparison.OrdinalIgnoreCase))
                         _returningKeywordFound = true;
                 }
+                else if (stmt.IsQuery && alphaLen == 6 && (alphaStartCh is 'u' or 'U'))
+                {
+                    MarkForUpdate(stmt, alphaStartPos);
+                }
                 else if (_returningKeywordFound && alphaLen == 4 && (alphaStartCh is 'i' or 'I'))
                 {
                     if (_sql.AsSpan(alphaStartPos, 4).Equals("INTO", StringComparison.OrdinalIgnoreCase))
@@ -251,10 +259,19 @@ internal sealed class SqlParser(string sql)
             lastCh = ch;
         }
 
+        if (stmt.IsQuery && lastWasAlpha && numChars - alphaStartPos == 6)
+            MarkForUpdate(stmt, alphaStartPos); // "... FOR UPDATE" at the very end
+
         // a statement made only of a keyword (e.g. "COMMIT") never sees a
         // non-alpha character after it
         if (!initialKeywordFound && lastWasAlpha && !stmt.IsDdl)
             stmt.DetermineStatementType(_sql[alphaStartPos..].ToUpperInvariant());
+    }
+
+    private void MarkForUpdate(Statement stmt, int pos)
+    {
+        if (_sql.AsSpan(pos, 6).Equals("UPDATE", StringComparison.OrdinalIgnoreCase))
+            stmt.IsForUpdate = true;
     }
 
     private void ParseQuotedString(char quote)

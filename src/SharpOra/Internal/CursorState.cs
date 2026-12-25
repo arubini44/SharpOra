@@ -5,111 +5,179 @@ namespace SharpOra.Internal;
 /// <summary>
 /// Raw storage for a batch of fetched rows: each cell is a slice of a shared
 /// byte arena (the value exactly as received), decoded only on access.
-/// Cells that are not plain bytes (rowids, nested cursors) are kept as objects.
+/// Cells that are not plain bytes (rowids, LOBs, nested cursors) are kept as
+/// objects. Rows are written one at a time, in order; buffers are reused by the
+/// cursors of a session.
 /// </summary>
 internal sealed class RowBuffer
 {
-    private byte[] _data = new byte[4096];
-    private int _used;
-    private int[] _offsets = [];
-    private int[] _lengths = [];
-    private object?[]? _objects;
-    private int _columns;
+    private const int NullCell = -1;
+    private const int ObjectCell = -2;
 
-    public int Columns => _columns;
+    /// <summary>A slice of the arena, or a length that says where else the value is.</summary>
+    private struct Cell
+    {
+        public int Offset;
+        public int Length;
+    }
+
+    private byte[] _data = [];
+    private int _used;
+    private Cell[] _cells = [];
+    private object?[] _objects = [];    // allocated only if needed, same indexes as _cells
+    private int _columns;
+    private int _rowStart;              // first cell of the row being written
+
+    // the last row of the previous batch: values repeated by the server refer to it
+    private byte[] _previousData = [];
+    private Cell[] _previousCells = [];
+    private object?[] _previousObjects = [];
+
+    /// <summary>Bytes used in the arena.</summary>
     public int Used { get => _used; set => _used = value; }
 
-    public void Reset(int columns, int rows)
+    /// <summary>Memory held, in bytes (LOB data and other objects not included).</summary>
+    public long Capacity => _data.Length + _previousData.Length + 8L * (_cells.Length + _objects.Length);
+
+    /// <summary>Forgets all rows and prepares for rows with the given number of columns.</summary>
+    public void Reset(int columns)
     {
         _columns = columns;
         _used = 0;
-        int cells = Math.Max(columns * Math.Max(rows, 1), 1);
-        if (_offsets.Length < cells)
-        {
-            _offsets = new int[cells];
-            _lengths = new int[cells];
-        }
-        if (_objects is not null)
-            Array.Clear(_objects);
+        _rowStart = 0;
+        Array.Clear(_objects);
     }
 
-    private void EnsureRows(int row)
+    /// <summary>Forgets all rows but keeps a copy of one, for <see cref="RepeatPrevious"/>.</summary>
+    public void ResetKeeping(int row)
     {
-        int needed = (row + 1) * _columns;
-        if (_offsets.Length < needed)
+        int start = row * _columns;
+        if (_previousCells.Length < _columns)
+            _previousCells = new Cell[_columns];
+        int size = 0;
+        bool hasObjects = false;
+        for (int i = 0; i < _columns; i++)
         {
-            int size = Math.Max(needed, _offsets.Length * 2);
-            Array.Resize(ref _offsets, size);
-            Array.Resize(ref _lengths, size);
-            if (_objects is not null)
-                Array.Resize(ref _objects, size);
+            var cell = _cells[start + i];
+            hasObjects |= cell.Length == ObjectCell;
+            size += Math.Max(0, cell.Length);
+        }
+        if (_previousData.Length < size)
+            _previousData = new byte[Math.Max(size, 64)];
+        if (hasObjects && _previousObjects.Length < _columns)
+            _previousObjects = new object?[_columns];
+        size = 0;
+        for (int i = 0; i < _columns; i++)
+        {
+            var cell = _cells[start + i];
+            if (cell.Length >= 0)
+            {
+                _data.AsSpan(cell.Offset, cell.Length).CopyTo(_previousData.AsSpan(size));
+                cell.Offset = size;
+                size += cell.Length;
+            }
+            else if (cell.Length == ObjectCell)
+            {
+                _previousObjects[i] = _objects[start + i];
+            }
+            _previousCells[i] = cell;
+        }
+        Reset(_columns);
+    }
+
+    /// <summary>Drops references to objects before the buffer is kept for another cursor.</summary>
+    public void Clear()
+    {
+        Reset(0);
+        Array.Clear(_previousObjects);
+    }
+
+    /// <summary>Starts writing a row.</summary>
+    public void BeginRow(int row)
+    {
+        _rowStart = row * _columns;
+        int needed = _rowStart + _columns;
+        if (_cells.Length < needed)
+        {
+            Array.Resize(ref _cells, Math.Max(needed, _cells.Length * 2));
+            if (_objects.Length > 0)
+                Array.Resize(ref _objects, _cells.Length);
         }
     }
 
-    public void SetBytes(int row, int col, ReadOnlySpan<byte> value)
+    public void SetBytes(int col, ReadOnlySpan<byte> value)
     {
-        EnsureRows(row);
         if (_data.Length - _used < value.Length)
-            Array.Resize(ref _data, (int)Math.Min(Array.MaxLength, Math.Max((long)_used + value.Length, (long)_data.Length * 2)));
+            Array.Resize(ref _data, (int)Math.Min(Array.MaxLength, Math.Max(256, Math.Max((long)_used + value.Length, (long)_data.Length * 2))));
         value.CopyTo(_data.AsSpan(_used));
-        int cell = row * _columns + col;
-        _offsets[cell] = _used;
-        _lengths[cell] = value.Length;
+        _cells[_rowStart + col] = new Cell { Offset = _used, Length = value.Length };
         _used += value.Length;
-        if (_objects is not null)
-            _objects[cell] = null;
     }
 
-    public void SetNull(int row, int col)
-    {
-        EnsureRows(row);
-        int cell = row * _columns + col;
-        _lengths[cell] = -1;
-        if (_objects is not null)
-            _objects[cell] = null;
-    }
+    public void SetNull(int col) => _cells[_rowStart + col].Length = NullCell;
 
-    public void SetObject(int row, int col, object? value)
+    public void SetObject(int col, object? value) => SetObjectAt(_rowStart + col, value);
+
+    /// <summary>Replaces the object of a cell that has already been written (a LOB once it has been read).</summary>
+    public void ReplaceObject(int row, int col, object value) => SetObjectAt(row * _columns + col, value);
+
+    private void SetObjectAt(int cell, object? value)
     {
-        EnsureRows(row);
-        int cell = row * _columns + col;
-        _objects ??= new object?[_offsets.Length];
-        if (_objects.Length < _offsets.Length)
-            Array.Resize(ref _objects, _offsets.Length);
+        if (value is null)
+        {
+            _cells[cell].Length = NullCell;
+            return;
+        }
+        if (_objects.Length < _cells.Length)
+            Array.Resize(ref _objects, _cells.Length);
         _objects[cell] = value;
-        _lengths[cell] = value is null ? -1 : -2;
+        _cells[cell].Length = ObjectCell;
     }
 
-    public void CopyCell(RowBuffer source, int sourceRow, int col, int row)
+    /// <summary>The column has the same value as in an earlier row of this batch: the cells share it.</summary>
+    public void Repeat(int col, int sourceRow)
     {
-        int cell = sourceRow * source._columns + col;
-        int length = source._lengths[cell];
-        if (length == -1)
-            SetNull(row, col);
-        else if (length == -2)
-            SetObject(row, col, source._objects![cell]);
+        int source = sourceRow * _columns + col;
+        if (_cells[source].Length == ObjectCell)
+            SetObject(col, _objects[source]);
         else
-            SetBytes(row, col, source._data.AsSpan(source._offsets[cell], length));
+            _cells[_rowStart + col] = _cells[source];
     }
 
-    public bool IsNull(int row, int col) => _lengths[row * _columns + col] == -1;
-
-    public bool IsObject(int row, int col) => _lengths[row * _columns + col] == -2;
-
-    public object? GetObject(int row, int col) => _objects?[row * _columns + col];
-
-    public ReadOnlySpan<byte> GetBytes(int row, int col)
+    /// <summary>The column has the same value as in the row kept by <see cref="ResetKeeping"/>.</summary>
+    public void RepeatPrevious(int col)
     {
-        int cell = row * _columns + col;
-        int length = _lengths[cell];
-        return length < 0 ? default : _data.AsSpan(_offsets[cell], length);
+        if (col >= _previousCells.Length)
+            throw new SharpOraException("The server repeated a value of a row that was not received.", SharpOraException.ErrorProtocol);
+        var cell = _previousCells[col];
+        if (cell.Length == ObjectCell)
+            SetObject(col, _previousObjects[col]);
+        else if (cell.Length == NullCell)
+            SetNull(col);
+        else
+            SetBytes(col, _previousData.AsSpan(cell.Offset, cell.Length));
     }
 
-    public ReadOnlyMemory<byte> GetMemory(int row, int col)
+    public bool IsNull(int row, int col) => _cells[row * _columns + col].Length == NullCell;
+
+    /// <summary>The object stored in a cell, or null when it holds bytes or is NULL.</summary>
+    public object? GetObject(int row, int col)
     {
         int cell = row * _columns + col;
-        int length = _lengths[cell];
-        return length < 0 ? default : _data.AsMemory(_offsets[cell], length);
+        return _cells[cell].Length == ObjectCell ? _objects[cell] : null;
+    }
+
+    /// <summary>Returns the bytes of a cell (empty for objects); false when it is NULL.</summary>
+    public bool TryGetBytes(int row, int col, out ReadOnlySpan<byte> value)
+    {
+        var cell = _cells[row * _columns + col];
+        if (cell.Length >= 0)
+        {
+            value = new ReadOnlySpan<byte>(_data, cell.Offset, cell.Length);
+            return true;
+        }
+        value = default;
+        return cell.Length == ObjectCell;
     }
 }
 
@@ -136,17 +204,42 @@ internal sealed class FetchVar
 /// <summary>The execution state of a statement: fetched rows and counters (python-oracledb's cursor impl).</summary>
 internal sealed class CursorState
 {
-    public CursorState(Statement statement, int fetchSize)
+    /// <summary>Rows of the first batch, and of every batch when the size is not adapted.</summary>
+    public const int DefaultFetchSize = 100;
+
+    private const int MaxAutoFetchSize = 5000;
+    private const int MaxAutoBatchBytes = 1024 * 1024;
+
+    private readonly OracleSession _session;
+    private readonly int _requestedFetchSize;
+    private RowBuffer? _rows;
+
+    /// <param name="session">The session the cursor belongs to.</param>
+    /// <param name="statement">The statement being executed.</param>
+    /// <param name="fetchSize">Rows per round trip chosen by the application, or 0 to let the driver adapt it.</param>
+    /// <param name="singleRow">The application expects one row.</param>
+    public CursorState(OracleSession session, Statement statement, int fetchSize, bool singleRow = false)
     {
+        _session = session;
         Statement = statement;
-        FetchSize = Math.Max(1, fetchSize);
+        _requestedFetchSize = fetchSize;
+        FetchSize = fetchSize > 0 ? fetchSize : DefaultFetchSize;
+        // Asking for a second row lets the server see that there is none and
+        // finish the cursor. With FOR UPDATE SKIP LOCKED, however, rows are
+        // locked as they are fetched: take only the one that is wanted.
+        if (singleRow)
+            FetchSize = Math.Min(FetchSize, statement.IsForUpdate ? 1 : 2);
     }
 
-    public Statement Statement { get; set; }
-    public int FetchSize { get; set; }
+    public Statement Statement { get; }
 
-    public RowBuffer Rows { get; private set; } = new();
-    public RowBuffer PreviousRows { get; private set; } = new();
+    /// <summary>Number of rows asked by the next request.</summary>
+    public int FetchSize { get; private set; }
+
+    /// <summary>The fetch size chosen by the application (0 = adaptive), for the cursors returned by this one.</summary>
+    public int RequestedFetchSize => _requestedFetchSize;
+
+    public RowBuffer Rows => _rows ??= _session.RentRowBuffer();
 
     /// <summary>Number of rows in <see cref="Rows"/> (current batch).</summary>
     public int BufferRowCount;
@@ -160,20 +253,75 @@ internal sealed class CursorState
 
     public int NumColumns => Statement.FetchVars?.Length ?? 0;
 
-    /// <summary>Starts a new batch; the previous one is kept for duplicate-column compression.</summary>
+    /// <summary>Starts a new batch; the last row is kept for duplicate-column compression.</summary>
     public void StartBatch()
     {
-        (Rows, PreviousRows) = (PreviousRows, Rows);
-        Rows.Reset(NumColumns, FetchSize);
+        if (BufferRowCount > 0)
+        {
+            AdaptFetchSize();
+            Rows.ResetKeeping(LastRowIndex);
+        }
+        else
+        {
+            Rows.Reset(NumColumns);
+        }
         BufferRowCount = 0;
         BufferIndex = 0;
     }
 
-    /// <summary>Clears the current batch without swapping (used when a describe arrives).</summary>
+    /// <summary>Clears the current batch (used when a describe arrives).</summary>
     public void ResetBatch()
     {
-        Rows.Reset(NumColumns, FetchSize);
+        Rows.Reset(NumColumns);
         BufferRowCount = 0;
         BufferIndex = 0;
+    }
+
+    /// <summary>
+    /// A result that needs more than one round trip is likely to be a large
+    /// one: ask for more rows each time, as long as a batch stays small in
+    /// memory. A size chosen by the application is never changed.
+    /// </summary>
+    private void AdaptFetchSize()
+    {
+        if (_requestedFetchSize > 0)
+        {
+            FetchSize = _requestedFetchSize;
+            return;
+        }
+        // Rows of a FOR UPDATE SKIP LOCKED query are locked when they are
+        // fetched, each LOB brings its own prefetched data, and each nested
+        // cursor stays open on the server.
+        if (Statement.IsForUpdate || HasLobsOrCursors())
+        {
+            FetchSize = DefaultFetchSize;
+            return;
+        }
+        long rowBytes = Math.Max(1, Rows.Used / BufferRowCount) + 8L * NumColumns;
+        long rows = Math.Min(Math.Min(FetchSize * 4L, MaxAutoFetchSize), MaxAutoBatchBytes / rowBytes);
+        FetchSize = (int)Math.Max(DefaultFetchSize, rows);
+    }
+
+    private bool HasLobsOrCursors()
+    {
+        foreach (var v in Statement.FetchVars ?? [])
+        {
+            if (v.Fetch.OraType is OraType.Clob or OraType.Blob or OraType.Bfile or OraType.Cursor)
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>Gives the row storage back to the session. The cursor must not be read any more.</summary>
+    public void ReleaseRows()
+    {
+        if (_rows is { } rows)
+        {
+            _rows = null;
+            _session.ReturnRowBuffer(rows);
+        }
+        BufferRowCount = 0;
+        BufferIndex = 0;
+        MoreRowsToFetch = false;
     }
 }

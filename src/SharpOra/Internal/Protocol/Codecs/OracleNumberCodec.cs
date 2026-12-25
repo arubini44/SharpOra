@@ -146,7 +146,114 @@ internal static class OracleNumberCodec
         return numChars;
     }
 
+    // ------------------------------------------------------------------
+    // fast decoding: values whose mantissa fits in a machine integer are
+    // computed directly; everything else (and every unusual or invalid value)
+    // goes through the text form, which is exact for the whole NUMBER range
+    // ------------------------------------------------------------------
+
+    private static ReadOnlySpan<ulong> PowersOf100 =>
+    [
+        1, 100, 10_000, 1_000_000, 100_000_000, 10_000_000_000, 1_000_000_000_000,
+        100_000_000_000_000, 10_000_000_000_000_000, 1_000_000_000_000_000_000,
+    ];
+
+    private static ReadOnlySpan<double> PowersOf100Exact =>
+        [1e0, 1e2, 1e4, 1e6, 1e8, 1e10, 1e12, 1e14, 1e16, 1e18, 1e20, 1e22];
+
+    /// <summary>A NUMBER split as mantissa * 100^Exponent; the mantissa is in two parts of up to nine digit pairs.</summary>
+    private ref struct Parts
+    {
+        public ulong High;          // the first nine pairs
+        public ulong Low;           // the following ones, if any
+        public int PairCount;
+        public int LastPair;
+        public int Exponent;
+        public bool IsNegative;
+    }
+
+    /// <summary>
+    /// Splits a normalized NUMBER with at most <paramref name="maxPairs"/>
+    /// (up to 14) mantissa bytes. Returns false for anything else.
+    /// </summary>
+    private static bool TrySplit(ReadOnlySpan<byte> data, int maxPairs, out Parts parts)
+    {
+        parts = default;
+        if (data.Length < 2)
+            return false;
+        int first = data[0];
+        var pairs = data[1..];
+        if ((first & 0x80) == 0)
+        {
+            parts.IsNegative = true;
+            first = (byte)~first;
+            if (pairs[^1] == 102)
+                pairs = pairs[..^1];
+        }
+        if (pairs.IsEmpty || pairs.Length > maxPairs)
+            return false;
+
+        ulong high = 0, low = 0;
+        int digits = 0;
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            digits = parts.IsNegative ? 101 - pairs[i] : pairs[i] - 1;
+            if ((uint)digits > 99 || (i == 0 && digits == 0))
+                return false;
+            if (i < 9)
+                high = high * 100 + (uint)digits;
+            else
+                low = low * 100 + (uint)digits;
+        }
+        parts.High = high;
+        parts.Low = low;
+        parts.PairCount = pairs.Length;
+        parts.LastPair = digits;
+        parts.Exponent = first - 193 - (pairs.Length - 1);
+        return digits != 0;
+    }
+
     public static decimal DecodeDecimal(ReadOnlySpan<byte> data)
+    {
+        if (data.Length == 1 && data[0] == 0x80)
+            return 0m;
+        if (!TrySplit(data, 14, out var p))
+            return DecodeDecimalFromText(data);
+        if (p.Exponent >= 0)
+        {
+            // at most 28 digits in total always fit in the 96 bits of a decimal
+            if (p.Exponent > 9 || p.PairCount + p.Exponent > 14)
+                return DecodeDecimalFromText(data);
+            if (p.PairCount + p.Exponent <= 9)
+                return ToDecimal(p.High * PowersOf100[p.Exponent], 0, p.IsNegative);
+            return ToDecimal(Mantissa(p) * PowersOf100[p.Exponent], 0, p.IsNegative);
+        }
+        // same scale as the text form: no trailing zero ("1.5", not "1.50")
+        int scale = -2 * p.Exponent;
+        bool dropZero = p.LastPair % 10 == 0;
+        if (dropZero)
+            scale--;
+        if (scale > 28)
+            return DecodeDecimalFromText(data);
+        if (p.PairCount <= 9)
+            return ToDecimal(dropZero ? p.High / 10 : p.High, scale, p.IsNegative);
+        var mantissa = Mantissa(p);
+        return ToDecimal(dropZero ? mantissa / 10 : mantissa, scale, p.IsNegative);
+    }
+
+    private static UInt128 Mantissa(in Parts p) =>
+        p.PairCount <= 9 ? p.High : (UInt128)p.High * PowersOf100[p.PairCount - 9] + p.Low;
+
+    private static decimal ToDecimal(ulong mantissa, int scale, bool isNegative) =>
+        new((int)mantissa, (int)(mantissa >> 32), 0, isNegative, (byte)scale);
+
+    private static decimal ToDecimal(UInt128 mantissa, int scale, bool isNegative)
+    {
+        ulong low = (ulong)mantissa;
+        return new decimal((int)low, (int)(low >> 32), (int)(ulong)(mantissa >> 64), isNegative, (byte)scale);
+    }
+
+    internal static decimal DecodeDecimalFromText(ReadOnlySpan<byte> data)
     {
         Span<char> chars = stackalloc char[NumberAsTextChars + 2];
         int n = Decode(data, chars, out _);
@@ -192,12 +299,38 @@ internal static class OracleNumberCodec
 
     public static double DecodeDouble(ReadOnlySpan<byte> data)
     {
+        // an integer up to 2^53 multiplied or divided by an exactly represented
+        // power of ten is correctly rounded, like parsing the decimal text
+        if (TrySplit(data, 9, out var p) && p.High <= 1UL << 53 && p.Exponent is >= -11 and <= 11)
+        {
+            double value = p.High;
+            value = p.Exponent >= 0 ? value * PowersOf100Exact[p.Exponent] : value / PowersOf100Exact[-p.Exponent];
+            return p.IsNegative ? -value : value;
+        }
+        return DecodeDoubleFromText(data);
+    }
+
+    internal static double DecodeDoubleFromText(ReadOnlySpan<byte> data)
+    {
         Span<char> chars = stackalloc char[NumberAsTextChars + 2];
         int n = Decode(data, chars, out _);
         return double.Parse(chars[..n], NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture);
     }
 
     public static long DecodeInt64(ReadOnlySpan<byte> data)
+    {
+        if (data.Length == 1 && data[0] == 0x80)
+            return 0;
+        // up to 18 digits always fit in a long
+        if (TrySplit(data, 9, out var p) && p.Exponent >= 0 && p.PairCount + p.Exponent <= 9)
+        {
+            long value = (long)(p.High * PowersOf100[p.Exponent]);
+            return p.IsNegative ? -value : value;
+        }
+        return DecodeInt64FromText(data);
+    }
+
+    internal static long DecodeInt64FromText(ReadOnlySpan<byte> data)
     {
         Span<char> chars = stackalloc char[NumberAsTextChars + 2];
         int n = Decode(data, chars, out bool isInteger);
@@ -223,23 +356,64 @@ internal static class OracleNumberCodec
 
     public static int Encode(decimal value, Span<byte> buffer)
     {
-        Span<char> text = stackalloc char[64];
-        value.TryFormat(text, out int n, default, CultureInfo.InvariantCulture);
-        return Encode(text[..n], buffer);
+        Span<int> bits = stackalloc int[4];
+        decimal.GetBits(value, bits);
+        ulong low = (ulong)(uint)bits[1] << 32 | (uint)bits[0];
+        int scale = (bits[3] >> 16) & 0xFF;
+        bool isNegative = bits[3] < 0;
+        // NUMBER digits come in pairs aligned on the decimal point
+        bool oddScale = (scale & 1) != 0;
+        int scalePairs = (scale + 1) / 2;
+        if (bits[2] == 0 && low <= ulong.MaxValue / 10)
+            return EncodeInteger(0, oddScale ? low * 10 : low, scalePairs, isNegative, buffer);
+        var mantissa = new UInt128((uint)bits[2], low);
+        if (oddScale)
+            mantissa *= 10;
+        var (high, rest) = UInt128.DivRem(mantissa, PowersOf100[9]);
+        return EncodeInteger((ulong)high, (ulong)rest, scalePairs, isNegative, buffer);
     }
 
-    public static int Encode(long value, Span<byte> buffer)
-    {
-        Span<char> text = stackalloc char[32];
-        value.TryFormat(text, out int n, default, CultureInfo.InvariantCulture);
-        return Encode(text[..n], buffer);
-    }
+    public static int Encode(long value, Span<byte> buffer) =>
+        EncodeInteger(0, value < 0 ? (ulong)-value : (ulong)value, 0, value < 0, buffer);
 
-    public static int Encode(ulong value, Span<byte> buffer)
+    public static int Encode(ulong value, Span<byte> buffer) => EncodeInteger(0, value, 0, false, buffer);
+
+    /// <summary>
+    /// Encodes (high * 10^18 + low) * 100^-scalePairs. When high is not zero,
+    /// low is below 10^18.
+    /// </summary>
+    private static int EncodeInteger(ulong high, ulong low, int scalePairs, bool isNegative, Span<byte> buffer)
     {
-        Span<char> text = stackalloc char[32];
-        value.TryFormat(text, out int n, default, CultureInfo.InvariantCulture);
-        return Encode(text[..n], buffer);
+        if ((high | low) == 0)
+        {
+            buffer[0] = 128;
+            return 1;
+        }
+        // base-100 digits, least significant first
+        Span<byte> pairs = stackalloc byte[20];
+        int count = 0;
+        while (low != 0 || (high != 0 && count < 9))
+        {
+            (low, ulong pair) = Math.DivRem(low, 100);
+            pairs[count++] = (byte)pair;
+        }
+        while (high != 0)
+        {
+            (high, ulong pair) = Math.DivRem(high, 100);
+            pairs[count++] = (byte)pair;
+        }
+
+        int exponentByte = 193 + count - 1 - scalePairs;
+        buffer[0] = (byte)(isNegative ? ~exponentByte : exponentByte);
+        int last = 0;
+        while (pairs[last] == 0)
+            last++; // trailing zeros are not stored
+        int length = 1;
+        for (int i = count - 1; i >= last; i--)
+            buffer[length++] = (byte)(isNegative ? 101 - pairs[i] : pairs[i] + 1);
+        if (isNegative)
+            buffer[length++] = 102; // there are always fewer than 20 mantissa bytes here
+        return length;
     }
 
     public static int Encode(double value, Span<byte> buffer)
