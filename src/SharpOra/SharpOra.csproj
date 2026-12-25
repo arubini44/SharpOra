@@ -6,7 +6,7 @@
     <IsTrimmable>true</IsTrimmable>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <PackageId>SharpOra</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Description>Fully managed thin ADO.NET driver for Oracle Database. Speaks the Oracle Net (TNS/TTC) protocol directly: no Oracle Client, no native libraries.</Description>
     <PackageTags>oracle;ado.net;database;thin;driver</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>

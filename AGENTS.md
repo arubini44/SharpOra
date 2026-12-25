@@ -16,7 +16,7 @@ Goals, in priority order:
 
 ## Status
 
-Version 0.1.0, pre-release, not yet on NuGet. Milestones 1–6 below are implemented; milestone 7 is in progress (Dapper tests and `SharpOraDataSource` exist; AOT smoke test runs in CI; package icon missing). See the README for the supported feature set and known limitations.
+Version 0.2.0, early development, published on NuGet. Milestones 1–6 below are implemented; milestone 7 is in progress (Dapper tests and `SharpOraDataSource` exist; AOT smoke test runs in CI; package icon missing). See the README for the supported feature set and known limitations.
 
 ## Repository layout
 
