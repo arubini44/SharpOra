@@ -32,11 +32,18 @@ internal sealed class SessionSettings
 internal sealed class OracleSession : IDisposable
 {
     public const string DriverName = "SharpOra";
-    /// <summary>Driver version reported to the server; keep in sync with the package version.</summary>
-    public const string DriverVersion = "0.1.0";
 
-    /// <summary>The version encoded as python-oracledb does: major &lt;&lt; 24 | minor &lt;&lt; 20 | patch &lt;&lt; 12.</summary>
-    public const uint DriverVersionNumber = 0u << 24 | 1u << 20 | 0u << 12;
+    // taken from the assembly, whose version is the one of the package
+    private static readonly Version AssemblyVersion = typeof(OracleSession).Assembly.GetName().Version ?? new Version(0, 0, 0);
+
+    /// <summary>Driver version reported to the server (V$SESSION_CONNECT_INFO).</summary>
+    public static readonly string DriverVersion = AssemblyVersion.ToString(3);
+
+    public static readonly uint DriverVersionNumber = EncodeVersion(AssemblyVersion);
+
+    /// <summary>Encodes a version as python-oracledb does: major &lt;&lt; 24 | minor &lt;&lt; 20 | patch &lt;&lt; 12.</summary>
+    internal static uint EncodeVersion(Version version) =>
+        (uint)version.Major << 24 | (uint)version.Minor << 20 | (uint)version.Build << 12;
 
     private readonly SemaphoreSlim _writeLock = new(1, 1);
 

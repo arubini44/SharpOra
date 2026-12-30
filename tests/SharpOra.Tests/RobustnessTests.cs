@@ -1,5 +1,6 @@
 using System.Data;
 using SharpOra.FakeServer;
+using SharpOra.Internal;
 
 namespace SharpOra.Tests;
 
@@ -95,6 +96,15 @@ public class RobustnessTests : FakeServerTest
         Assert.Throws<ArgumentException>(() => cmd.BuildSql());
         cmd.BindByName = false; // the name is not used at all
         Assert.Equal("BEGIN p(:1); END;", cmd.BuildSql());
+    }
+
+    [Fact]
+    public void The_version_sent_to_the_server_is_the_one_of_the_assembly()
+    {
+        var version = typeof(SharpOraConnection).Assembly.GetName().Version!;
+        Assert.Equal($"{version.Major}.{version.Minor}.{version.Build}", OracleSession.DriverVersion);
+        Assert.Equal(OracleSession.EncodeVersion(version), OracleSession.DriverVersionNumber);
+        Assert.Equal(0x01203000u, OracleSession.EncodeVersion(new Version(1, 2, 3)));
     }
 
     [Fact]
