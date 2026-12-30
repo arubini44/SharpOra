@@ -16,6 +16,7 @@ namespace SharpOra.Internal;
 internal sealed class SessionSettings
 {
     public required string DataSource { get; init; }
+    public string? TnsAdmin { get; init; }
     public required string User { get; init; }
     public required string Password { get; init; }
     public string? NewPassword { get; init; }
@@ -130,7 +131,7 @@ internal sealed class OracleSession : IDisposable
 
     public async ValueTask OpenAsync(SessionSettings settings, bool async, CancellationToken cancellationToken)
     {
-        var descriptor = ConnectDescriptor.Parse(settings.DataSource);
+        var descriptor = ConnectDescriptor.Resolve(settings.DataSource, settings.TnsAdmin);
         // the descriptor may limit the TCP connection alone; the connection
         // timeout covers everything up to the end of the logon
         var tcpTimeout = descriptor.TransportConnectTimeout ?? settings.ConnectTimeout;
@@ -179,9 +180,10 @@ internal sealed class OracleSession : IDisposable
                 return;
             }
         }
-        throw lastError is SharpOraException { Number: > 0 } oraError
-            ? oraError
-            : new SharpOraException($"Cannot connect to {settings.DataSource}: {lastError?.Message}", SharpOraException.ErrorConnectionFailed, lastError);
+        if (lastError is SharpOraException { Number: > 0 } oraError)
+            throw oraError;
+        var hint = descriptor.NotAnAlias is null ? "" : $" ('{settings.DataSource.Trim()}' was used as a host name because {descriptor.NotAnAlias}.)";
+        throw new SharpOraException($"Cannot connect to {settings.DataSource}: {lastError?.Message}{hint}", SharpOraException.ErrorConnectionFailed, lastError);
     }
 
     private async ValueTask ConnectPhaseOneAsync(NetAddress address, string connectString, ConnectDescriptor descriptor,

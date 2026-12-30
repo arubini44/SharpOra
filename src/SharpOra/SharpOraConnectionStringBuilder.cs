@@ -8,7 +8,9 @@ namespace SharpOra;
 /// Builds and parses SharpOra connection strings. Keywords follow ODP.NET:
 /// <c>Data Source</c>, <c>User Id</c>, <c>Password</c>, <c>Pooling</c>,
 /// <c>Min Pool Size</c>, <c>Max Pool Size</c>, <c>Connection Timeout</c>,
-/// <c>Connection Lifetime</c>, <c>Statement Cache Size</c>, <c>DBA Privilege</c>.
+/// <c>Connection Lifetime</c>, <c>Statement Cache Size</c>, <c>DBA Privilege</c>,
+/// <c>Tns Admin</c>. Keywords that only tune ODP.NET's own pool, such as
+/// <c>Incr Pool Size</c> or <c>Self Tuning</c>, are accepted and have no effect.
 /// </summary>
 public sealed class SharpOraConnectionStringBuilder : DbConnectionStringBuilder
 {
@@ -40,6 +42,19 @@ public sealed class SharpOraConnectionStringBuilder : DbConnectionStringBuilder
         ["DBA Privilege"] = DbaPrivilegeKey,
         ["Persist Security Info"] = PersistSecurityInfoKey,
         ["Validate Connection"] = ValidateConnectionKey,
+        ["Tns Admin"] = TnsAdminKey,
+        ["Tns_Admin"] = TnsAdminKey,
+        ["TnsAdmin"] = TnsAdminKey,
+        ["Enlist"] = EnlistKey,
+        ["Incr Pool Size"] = IncrPoolSizeKey,
+        ["Decr Pool Size"] = DecrPoolSizeKey,
+        ["Pool Regulator"] = PoolRegulatorKey,
+        ["Self Tuning"] = SelfTuningKey,
+        ["Metadata Pooling"] = MetadataPoolingKey,
+        ["Statement Cache Purge"] = StatementCachePurgeKey,
+        ["HA Events"] = HaEventsKey,
+        ["Load Balancing"] = LoadBalancingKey,
+        ["Application Continuity"] = ApplicationContinuityKey,
     };
 
     private const string DataSourceKey = "Data Source";
@@ -55,6 +70,21 @@ public sealed class SharpOraConnectionStringBuilder : DbConnectionStringBuilder
     private const string DbaPrivilegeKey = "DBA Privilege";
     private const string PersistSecurityInfoKey = "Persist Security Info";
     private const string ValidateConnectionKey = "Validate Connection";
+    private const string TnsAdminKey = "Tns Admin";
+    private const string EnlistKey = "Enlist";
+
+    // Accepted so that ODP.NET connection strings can be used as they are, but
+    // without effect: they change how ODP.NET manages its resources, never the
+    // result of a statement. Anything else that is not implemented is refused.
+    private const string IncrPoolSizeKey = "Incr Pool Size";
+    private const string DecrPoolSizeKey = "Decr Pool Size";
+    private const string PoolRegulatorKey = "Pool Regulator";
+    private const string SelfTuningKey = "Self Tuning";
+    private const string MetadataPoolingKey = "Metadata Pooling";
+    private const string StatementCachePurgeKey = "Statement Cache Purge";
+    private const string HaEventsKey = "HA Events";
+    private const string LoadBalancingKey = "Load Balancing";
+    private const string ApplicationContinuityKey = "Application Continuity";
 
     /// <summary>Creates an empty builder.</summary>
     public SharpOraConnectionStringBuilder()
@@ -110,7 +140,18 @@ public sealed class SharpOraConnectionStringBuilder : DbConnectionStringBuilder
             case PoolingKey:
             case PersistSecurityInfoKey:
             case ValidateConnectionKey:
+            case SelfTuningKey:
+            case MetadataPoolingKey:
+            case StatementCachePurgeKey:
+            case HaEventsKey:
+            case LoadBalancingKey:
+            case ApplicationContinuityKey:
                 ToBool(key, value);
+                break;
+            case EnlistKey:
+                // "dynamic" enlists only when the application asks for it, which throws
+                if (!"dynamic".Equals((value as string)?.Trim(), StringComparison.OrdinalIgnoreCase) && ToBool(key, value))
+                    throw new ArgumentException("'Enlist=true' is not supported: a connection does not take part in a System.Transactions transaction.");
                 break;
             case MinPoolSizeKey:
             case MaxPoolSizeKey:
@@ -118,6 +159,9 @@ public sealed class SharpOraConnectionStringBuilder : DbConnectionStringBuilder
             case ConnectionLifetimeKey:
             case ConnectionIdleTimeoutKey:
             case StatementCacheSizeKey:
+            case IncrPoolSizeKey:
+            case DecrPoolSizeKey:
+            case PoolRegulatorKey:
                 if (ToInt(key, value) < 0)
                     throw new ArgumentException($"'{key}' must not be negative.");
                 break;
@@ -158,13 +202,26 @@ public sealed class SharpOraConnectionStringBuilder : DbConnectionStringBuilder
     private bool GetBool(string key, bool defaultValue) => base.TryGetValue(key, out var v) ? ToBool(key, v) : defaultValue;
 
     /// <summary>
-    /// The database to connect to: EZConnect (<c>host[:port]/service_name</c>)
-    /// or a full connect descriptor (<c>(DESCRIPTION=(ADDRESS=...)(CONNECT_DATA=...))</c>).
+    /// The database to connect to: EZConnect (<c>host[:port]/service_name</c>),
+    /// a full connect descriptor (<c>(DESCRIPTION=(ADDRESS=...)(CONNECT_DATA=...))</c>)
+    /// or an alias of <c>tnsnames.ora</c> (see <see cref="TnsAdmin"/>).
     /// </summary>
     public string DataSource
     {
         get => GetString(DataSourceKey);
         set => this[DataSourceKey] = value;
+    }
+
+    /// <summary>
+    /// The directory of the <c>tnsnames.ora</c> that defines the aliases. When
+    /// empty (the default) it is the one of the environment variable
+    /// <c>TNS_ADMIN</c>, or else <c>network/admin</c> below <c>ORACLE_HOME</c>.
+    /// </summary>
+    [AllowNull]
+    public string TnsAdmin
+    {
+        get => GetString(TnsAdminKey);
+        set => this[TnsAdminKey] = value;
     }
 
     /// <summary>The database user.</summary>

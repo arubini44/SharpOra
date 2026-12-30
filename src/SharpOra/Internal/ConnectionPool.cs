@@ -77,6 +77,7 @@ internal sealed class ConnectionPool : IDisposable
             await session.OpenAsync(new SessionSettings
             {
                 DataSource = settings.DataSource,
+                TnsAdmin = settings.TnsAdmin,
                 User = settings.UserId,
                 Password = settings.Password,
                 ConnectTimeout = settings.OpenTimeout,

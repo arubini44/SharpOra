@@ -49,6 +49,13 @@ public class ConnectDescriptorTests
         Assert.Equal("dedicated", d.ServerType);
     }
 
+    [Theory]
+    [InlineData("(DESCRIPTION=(LOAD_BALANCE=ON)(ADDRESS=(PROTOCOL=TCP)(HOST=h)))", true)]
+    [InlineData("(DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=yes)(ADDRESS=(PROTOCOL=TCP)(HOST=h))))", true)]
+    [InlineData("(DESCRIPTION=(ADDRESS_LIST=(LOAD_BALANCE=off)(ADDRESS=(PROTOCOL=TCP)(HOST=h))))", false)]
+    [InlineData("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=h)))", false)]
+    public void Load_balancing(string text, bool expected) => Assert.Equal(expected, ConnectDescriptor.Parse(text).LoadBalance);
+
     [Fact]
     public void Descriptor_with_sid()
     {
@@ -205,6 +212,31 @@ public class ConnectionStringBuilderTests
         Assert.Throws<ArgumentException>(() => new SharpOraConnectionStringBuilder("Pooling=maybe"));
         Assert.Throws<ArgumentException>(() => new SharpOraConnectionStringBuilder("Max Pool Size=-1"));
         Assert.Throws<ArgumentException>(() => new SharpOraConnectionStringBuilder("DBA Privilege=ROOT"));
+        Assert.Throws<ArgumentException>(() => new SharpOraConnectionStringBuilder("Self Tuning=maybe"));
     }
 
+    [Fact]
+    public void Keywords_that_only_tune_odp_net_are_accepted()
+    {
+        var b = new SharpOraConnectionStringBuilder("Data Source=h/s;Incr Pool Size=5;Decr Pool Size=1;Self Tuning=false;HA Events=false;Load Balancing=false;"
+            + "Metadata Pooling=true;Statement Cache Purge=false;Pool Regulator=100;Application Continuity=true;Enlist=false");
+        Assert.Equal("h/s", b.DataSource);
+        b["Enlist"] = "dynamic";
+        b["Enlist"] = false;
+    }
+
+    /// <summary>Statements that the application expects to be part of a distributed transaction would be committed on their own.</summary>
+    [Fact]
+    public void Distributed_transactions_are_refused()
+    {
+        var e = Assert.Throws<ArgumentException>(() => new SharpOraConnectionStringBuilder("Data Source=h/s;Enlist=true"));
+        Assert.Contains("Enlist", e.Message);
+    }
+
+    [Theory]
+    [InlineData("Tns Admin")]
+    [InlineData("TNS_ADMIN")]
+    [InlineData("TnsAdmin")]
+    public void Tns_admin_keyword(string keyword) =>
+        Assert.Equal("C:/oracle/admin", new SharpOraConnectionStringBuilder($"{keyword}=C:/oracle/admin").TnsAdmin);
 }

@@ -20,6 +20,7 @@ internal sealed class ConnectionSettings
             ? connectionString
             : ConnectionStringWithoutPassword;
         DataSource = builder.DataSource;
+        TnsAdmin = builder.TnsAdmin;
         UserId = builder.UserId;
         Password = builder.Password;
         Pooling = builder.Pooling;
@@ -42,6 +43,7 @@ internal sealed class ConnectionSettings
     public string ConnectionStringWithoutPassword { get; }
     public string PublicConnectionString { get; }
     public string DataSource { get; }
+    public string TnsAdmin { get; }
     public string UserId { get; }
     public string Password { get; }
     public bool Pooling { get; }

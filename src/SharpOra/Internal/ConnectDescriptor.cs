@@ -37,8 +37,43 @@ internal sealed class ConnectDescriptor
     public TimeSpan? TransportConnectTimeout { get; set; }
     public bool LoadBalance { get; set; }
 
+    /// <summary>Why a name that looks like an alias of tnsnames.ora was taken as a host; null in all other cases.</summary>
+    public string? NotAnAlias { get; private set; }
+
     /// <summary>
-    /// Parses a "Data Source" value: an EZConnect string
+    /// The descriptor of a "Data Source" value: an alias of tnsnames.ora or
+    /// what <see cref="Parse"/> accepts. Like Oracle's clients with their
+    /// default settings, a plain name that is not an alias is a host.
+    /// </summary>
+    /// <param name="dataSource">The value of the connection string.</param>
+    /// <param name="tnsAdmin">The directory of tnsnames.ora, if the application gave one.</param>
+    public static ConnectDescriptor Resolve(string dataSource, string? tnsAdmin)
+    {
+        var name = dataSource.Trim();
+        if (!TnsNames.IsAliasSyntax(name))
+            return Parse(dataSource);
+        if (TnsNames.Find(name, tnsAdmin, out var outcome) is not { } connectString)
+        {
+            var host = Parse(name);
+            host.NotAnAlias = outcome;
+            return host;
+        }
+        try
+        {
+            return Parse(connectString);
+        }
+        catch (ArgumentException e)
+        {
+            throw new ArgumentException($"The alias '{name}' of tnsnames.ora is not valid: {e.Message}", e);
+        }
+        catch (NotSupportedException e)
+        {
+            throw new NotSupportedException($"The alias '{name}' of tnsnames.ora cannot be used: {e.Message}", e);
+        }
+    }
+
+    /// <summary>
+    /// Parses an EZConnect string
     /// (<c>[//]host[:port][/service_name][:server][/instance_name]</c>) or a
     /// full connect descriptor beginning with '('.
     /// </summary>
@@ -247,21 +282,28 @@ internal sealed class ConnectDescriptor
             if (child.Value is not null)
                 d.ApplyParameter(child.Name, child.Value);
         }
-        if (string.Equals(description.ChildValue("LOAD_BALANCE"), "ON", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(description.ChildValue("LOAD_BALANCE"), "YES", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(description.ChildValue("LOAD_BALANCE"), "TRUE", StringComparison.OrdinalIgnoreCase))
-            d.LoadBalance = true;
+        d.LoadBalance = IsOn(description, "LOAD_BALANCE");
 
+        string? localProtocol = null;
         foreach (var node in description.Children)
         {
             if (node.Name == "ADDRESS")
-                d.Addresses.Add(ParseAddress(node));
+            {
+                AddAddress(node);
+            }
             else if (node.Name == "ADDRESS_LIST")
+            {
+                d.LoadBalance |= IsOn(node, "LOAD_BALANCE");
                 foreach (var a in node.All("ADDRESS"))
-                    d.Addresses.Add(ParseAddress(a));
+                    AddAddress(a);
+            }
         }
         if (d.Addresses.Count == 0)
-            throw new ArgumentException("The connect descriptor does not contain any ADDRESS.");
+        {
+            throw localProtocol is null
+                ? new ArgumentException("The connect descriptor does not contain any ADDRESS.")
+                : new NotSupportedException($"Protocol '{localProtocol}' is not supported (only TCP is currently implemented).");
+        }
 
         var cd = description.Child("CONNECT_DATA");
         if (cd is not null)
@@ -272,7 +314,19 @@ internal sealed class ConnectDescriptor
             d.ServerType = cd.ChildValue("SERVER")?.ToLowerInvariant();
         }
         return d;
+
+        // Files written by Oracle's tools often list an address for clients on
+        // the same machine first; those clients can use the TCP one as well.
+        void AddAddress(Node node)
+        {
+            if (node.ChildValue("PROTOCOL")?.ToLowerInvariant() is ("ipc" or "beq" or "nmp") and var protocol)
+                localProtocol = protocol;
+            else
+                d.Addresses.Add(ParseAddress(node));
+        }
     }
+
+    private static bool IsOn(Node node, string name) => node.ChildValue(name)?.ToUpperInvariant() is "ON" or "YES" or "TRUE";
 
     private static NetAddress ParseAddress(Node node)
     {
