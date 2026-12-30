@@ -22,7 +22,7 @@ public sealed class SharpOraFactory : DbProviderFactory
     public override bool CanCreateCommandBuilder => false;
 
     /// <inheritdoc />
-    public override bool CanCreateDataAdapter => false;
+    public override bool CanCreateDataAdapter => true;
 
     /// <inheritdoc />
     public override DbCommand CreateCommand() => new SharpOraCommand();
@@ -32,6 +32,9 @@ public sealed class SharpOraFactory : DbProviderFactory
 
     /// <inheritdoc />
     public override DbConnectionStringBuilder CreateConnectionStringBuilder() => new SharpOraConnectionStringBuilder();
+
+    /// <inheritdoc />
+    public override DbDataAdapter CreateDataAdapter() => new SharpOraDataAdapter();
 
     /// <inheritdoc />
     public override DbParameter CreateParameter() => new SharpOraParameter();

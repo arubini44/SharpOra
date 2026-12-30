@@ -45,11 +45,82 @@ public sealed class SharpOraTransaction : DbTransaction
     public override Task RollbackAsync(CancellationToken cancellationToken = default) =>
         CompleteAsync(commit: false, async: true, cancellationToken).AsTask();
 
-    private async ValueTask CompleteAsync(bool commit, bool async, CancellationToken cancellationToken)
+    /// <summary>Savepoints are supported.</summary>
+    public override bool SupportsSavepoints => true;
+
+    /// <summary>
+    /// Creates a savepoint, or moves the existing one with the same name here.
+    /// Names that are not plain identifiers are quoted; case does not matter
+    /// for the others.
+    /// </summary>
+    /// <param name="savepointName">The name of the savepoint.</param>
+    public override void Save(string savepointName) =>
+        SavepointAsync("savepoint ", savepointName, async: false, CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="Save(string)" />
+    /// <param name="savepointName">The name of the savepoint.</param>
+    /// <param name="cancellationToken">Cancels the statement.</param>
+    public override Task SaveAsync(string savepointName, CancellationToken cancellationToken = default) =>
+        SavepointAsync("savepoint ", savepointName, async: true, cancellationToken).AsTask();
+
+    /// <summary>Undoes what was done after the savepoint. The transaction and the savepoint remain.</summary>
+    /// <param name="savepointName">The name of the savepoint.</param>
+    public override void Rollback(string savepointName) =>
+        SavepointAsync("rollback to savepoint ", savepointName, async: false, CancellationToken.None).GetAwaiter().GetResult();
+
+    /// <inheritdoc cref="Rollback(string)" />
+    /// <param name="savepointName">The name of the savepoint.</param>
+    /// <param name="cancellationToken">Cancels the statement.</param>
+    public override Task RollbackAsync(string savepointName, CancellationToken cancellationToken = default) =>
+        SavepointAsync("rollback to savepoint ", savepointName, async: true, cancellationToken).AsTask();
+
+    /// <summary>Does nothing: Oracle has no such statement, savepoints end with the transaction.</summary>
+    /// <param name="savepointName">The name of the savepoint.</param>
+    public override void Release(string savepointName)
+    {
+        _ = QuoteSavepoint(savepointName);
+        _ = ActiveConnection();
+    }
+
+    private async ValueTask SavepointAsync(string statement, string name, bool async, CancellationToken cancellationToken)
+    {
+        var sql = statement + QuoteSavepoint(name);
+        var conn = ActiveConnection();
+        cancellationToken.ThrowIfCancellationRequested();
+        var command = new SharpOraCommand(sql, conn) { Transaction = this };
+        await using (command.ConfigureAwait(false))
+        {
+            if (async)
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            else
+                command.ExecuteNonQuery();
+        }
+    }
+
+    private static string QuoteSavepoint(string name)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(name, "savepointName");
+        // a savepoint name cannot be a bind variable
+        if (name.AsSpan().IndexOfAny('"', '\0') >= 0)
+            throw new ArgumentException("A savepoint name cannot contain double quotes.", "savepointName");
+        bool plain = char.IsAsciiLetter(name[0]);
+        foreach (char c in name)
+            plain &= char.IsAsciiLetterOrDigit(c) || c is '_' or '$' or '#';
+        // quoted in the way Oracle stores it, so that reserved words can be used as well
+        return $"\"{(plain ? name.ToUpperInvariant() : name)}\"";
+    }
+
+    private SharpOraConnection ActiveConnection()
     {
         var conn = _connection ?? throw new InvalidOperationException("The transaction has already been committed or rolled back.");
         if (conn.State != ConnectionState.Open)
             throw new InvalidOperationException("The connection is not open.");
+        return conn;
+    }
+
+    private async ValueTask CompleteAsync(bool commit, bool async, CancellationToken cancellationToken)
+    {
+        var conn = ActiveConnection();
         // Once sent, a commit is not interrupted: its outcome would be unknown.
         // A rollback always goes through, even with a token that is already
         // cancelled: that may well be the reason for it.
