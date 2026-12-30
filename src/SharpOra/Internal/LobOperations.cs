@@ -254,17 +254,20 @@ internal static class LobOperations
         return result;
     }
 
+    /// <summary>True for a LOB that the database keeps until the client frees it.</summary>
+    public static bool IsTemp(LobLocator lob) =>
+        IsAbstract(lob) || (lob.Locator.Length > TnsConst.LobLocOffsetFlag4 && (lob.Locator[TnsConst.LobLocOffsetFlag4] & TnsConst.LobLocFlagsTemp) != 0);
+
+    /// <summary>True for a temporary LOB that is the value of an expression.</summary>
+    public static bool IsAbstract(LobLocator lob) =>
+        lob.Locator.Length > TnsConst.LobLocOffsetFlag4 && (lob.Locator[TnsConst.LobLocOffsetFlag1] & TnsConst.LobLocFlagsAbstract) != 0;
+
     /// <summary>Queues a temporary LOB to be freed with the next round trip.</summary>
     public static void FreeTemp(OracleSession session, LobLocator lob)
     {
-        var loc = lob.Locator;
-        if (lob.IsFreed || loc.Length <= TnsConst.LobLocOffsetFlag4)
+        if (lob.IsFreed || !IsTemp(lob))
             return;
-        if ((loc[TnsConst.LobLocOffsetFlag1] & TnsConst.LobLocFlagsAbstract) != 0
-            || (loc[TnsConst.LobLocOffsetFlag4] & TnsConst.LobLocFlagsTemp) != 0)
-        {
-            lob.IsFreed = true;
-            session.AddTempLobToClose(loc);
-        }
+        lob.IsFreed = true;
+        session.AddTempLobToClose(lob.Locator);
     }
 }

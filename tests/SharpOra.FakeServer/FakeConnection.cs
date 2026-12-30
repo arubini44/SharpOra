@@ -748,10 +748,14 @@ internal sealed class FakeConnection(FakeOracleServer server, Socket socket)
     {
         var locator = new byte[40];
         BinaryPrimitives.WriteInt32BigEndian(locator.AsSpan(20), server.Register(lob));
-        if (lob.Temporary)
+        if (lob.Abstract)
+        {
+            locator[4] |= 0x40;
+            Interlocked.Increment(ref lob.References);
+        }
+        else if (lob.Temporary)
         {
             locator[7] |= 1;
-            Interlocked.Increment(ref lob.References);
         }
         return locator;
     }
@@ -782,9 +786,9 @@ internal sealed class FakeConnection(FakeOracleServer server, Socket socket)
         for (; size > 0; size -= 40)
         {
             int id = LobId(_in.Raw(40));
-            if (!server.Lobs.TryGetValue(id, out var lob) || !lob.Temporary)
+            if (!server.Lobs.TryGetValue(id, out var lob) || !(lob.Temporary || lob.Abstract))
                 server.Errors.Enqueue($"The client freed LOB {id}, which is not a temporary LOB (any more).");
-            else if (Interlocked.Decrement(ref lob.References) == 0)
+            else if (!lob.Abstract || Interlocked.Decrement(ref lob.References) == 0)
                 server.Lobs.TryRemove(id, out _);
         }
     }
@@ -825,7 +829,7 @@ internal sealed class FakeConnection(FakeOracleServer server, Socket socket)
             case 0x110:
             {
                 server.Log.Enqueue("lob create");
-                w.U8(8).Raw(Locator(new FakeLob { Type = (byte)destOffset, Temporary = true })).Int(873).U8(0);
+                w.U8(8).Raw(Locator(server.LastCreatedLob = new FakeLob { Type = (byte)destOffset, Temporary = true })).Int(873).U8(0);
                 break;
             }
             case 0x40:

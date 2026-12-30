@@ -125,19 +125,20 @@ public class LobProtocolTests : FakeServerTest
         AssertUsable(conn);
     }
 
-    public static TheoryData<bool, bool, int, int> FetchedTemporaryLobs
+    public static TheoryData<bool, bool, bool, int, int> FetchedTemporaryLobs
     {
         get
         {
-            var data = new TheoryData<bool, bool, int, int>();
+            var data = new TheoryData<bool, bool, bool, int, int>();
             foreach (bool async in (ReadOnlySpan<bool>)[false, true])
             {
                 foreach (bool compress in (ReadOnlySpan<bool>)[false, true])
                 {
                     foreach (int rowsToRead in (ReadOnlySpan<int>)[40, 17, 0])
                     {
-                        data.Add(async, compress, rowsToRead, 0);
-                        data.Add(async, compress, rowsToRead, 100);
+                        data.Add(async, compress, true, rowsToRead, 0);
+                        data.Add(async, compress, true, rowsToRead, 100);
+                        data.Add(async, compress, false, rowsToRead, 0);
                     }
                 }
             }
@@ -152,13 +153,13 @@ public class LobProtocolTests : FakeServerTest
     /// </summary>
     [Theory]
     [MemberData(nameof(FetchedTemporaryLobs))]
-    public async Task Fetched_temporary_lobs_are_freed(bool async, bool compress, int rowsToRead, int pieceSize)
+    public async Task Fetched_temporary_lobs_are_freed(bool async, bool compress, bool isAbstract, int rowsToRead, int pieceSize)
     {
         const int Rows = 40;
         Server.LobPrefetch = 10;
         Server.SendPieceSize = pieceSize; // rows are parsed again when the rest of them arrives
         // each value is repeated 5 times, also across the batches of 7 rows
-        var temporary = Enumerable.Range(0, Rows / 5).Select(i => new FakeLob { Type = FakeType.Clob, Text = MixedText(50 + i), Temporary = true }).ToArray();
+        var temporary = Enumerable.Range(0, Rows / 5).Select(i => new FakeLob { Type = FakeType.Clob, Text = MixedText(50 + i), Temporary = !isAbstract, Abstract = isAbstract }).ToArray();
         var stored = new FakeLob { Type = FakeType.Blob, Bytes = Pattern(50) };
         Server.Query("select to_clob(x), b from t", new FakeQuery
         {
@@ -179,6 +180,64 @@ public class LobProtocolTests : FakeServerTest
             }
         }
         AssertUsable(conn); // carries the last requests to free
+        Assert.Equal(0, Server.TemporaryLobs);
+    }
+
+    /// <summary>A column can be the parameter itself: its temporary LOB is needed until the last row, and freed once.</summary>
+    [Theory]
+    [InlineData(false, 20)]
+    [InlineData(true, 20)]
+    [InlineData(false, 5)]
+    [InlineData(true, 0)]
+    public async Task Lob_parameters_live_as_long_as_the_reader(bool async, int rowsToRead)
+    {
+        const string Sql = "select :c from t";
+        var text = MixedText(5000);
+        Server.LobPrefetch = 100;
+        Server.Query(Sql, new FakeQuery { Columns = [new("C", FakeType.Clob)], RowCount = 20, Row = _ => [Server.LastCreatedLob] });
+        using var conn = Open();
+        using (var cmd = new SharpOraCommand(Sql, conn) { FetchSize = 3 })
+        {
+            cmd.Parameters.Add("c", SharpOraDbType.Clob, text, ParameterDirection.Input);
+            using var reader = async ? await cmd.ExecuteReaderAsync(Token) : cmd.ExecuteReader();
+            for (int i = 0; i < rowsToRead; i++)
+            {
+                Assert.True(async ? await reader.ReadAsync(Token) : reader.Read());
+                Assert.Equal(text, async ? await reader.GetFieldValueAsync<string>(0, Token) : reader.GetString(0));
+                AssertUsable(conn); // other round trips do not free it either
+                Assert.Equal(1, Server.TemporaryLobs);
+            }
+        }
+        AssertUsable(conn);
+        Assert.Equal(0, Server.TemporaryLobs);
+    }
+
+    [Fact]
+    public void Lob_parameters_live_as_long_as_the_ref_cursors()
+    {
+        const string Sql = "begin open :r1 for select :c from t; open :r2 for select :c from t; end;";
+        var text = MixedText(5000);
+        Server.LobPrefetch = 100;
+        FakeQuery Query() => new() { Columns = [new("C", FakeType.Clob)], RowCount = 4, Row = _ => [Server.LastCreatedLob] };
+        Server.Statement(Sql, _ => new FakeResult { Out = [(0, Query(), 0), (2, Query(), 0)] });
+        using var conn = Open();
+        using var cmd = new SharpOraCommand(Sql, conn) { FetchSize = 3 };
+        var r1 = cmd.Parameters.Add("r1", SharpOraDbType.RefCursor, null, ParameterDirection.Output);
+        cmd.Parameters.Add("c", SharpOraDbType.Clob, text, ParameterDirection.Input);
+        var r2 = cmd.Parameters.Add("r2", SharpOraDbType.RefCursor, null, ParameterDirection.Output);
+        cmd.ExecuteNonQuery();
+        foreach (var parameter in (SharpOraParameter[])[r1, r2])
+        {
+            AssertUsable(conn);
+            Assert.Equal(1, Server.TemporaryLobs);
+            using var reader = (SharpOraDataReader)parameter.Value!;
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.True(reader.Read());
+                Assert.Equal(text, reader.GetString(0));
+            }
+        }
+        AssertUsable(conn);
         Assert.Equal(0, Server.TemporaryLobs);
     }
 

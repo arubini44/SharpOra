@@ -7,8 +7,8 @@ namespace SharpOra.Internal;
 /// byte arena (the value exactly as received), decoded only on access.
 /// Cells that are not plain bytes (rowids, LOBs, nested cursors) are kept as
 /// objects. Rows are written one at a time, in order; buffers are reused by the
-/// cursors of a session. A query can return temporary LOBs: the database keeps
-/// them until it is told that their rows are gone.
+/// cursors of a session. A query can return temporary LOBs, which the database
+/// keeps until it is told that they are not needed any more.
 /// </summary>
 internal sealed class RowBuffer(OracleSession session)
 {
@@ -37,6 +37,12 @@ internal sealed class RowBuffer(OracleSession session)
     // per column, the last decoded value that is shared by several rows
     private (int Offset, object? Value)[] _shared = [];
 
+    // temporary LOBs to free at the end
+    private HashSet<LobLocator>? _heldLobs;
+
+    /// <summary>The LOBs of the parameters of the command, if any.</summary>
+    public BoundLobs? BoundLobs { get; set; }
+
     /// <summary>Some rows of this batch share a value: only then is <see cref="GetShared"/> worth a call.</summary>
     public bool HasRepeats { get; private set; }
 
@@ -64,10 +70,22 @@ internal sealed class RowBuffer(OracleSession session)
         HasRepeats = false;
     }
 
+    /// <summary>
+    /// Frees the LOB of a row that has been left behind. "Abstract" LOBs, the
+    /// usual result of an expression, are counted by the server: one request
+    /// for each locator received, even if other rows have the same LOB (seen
+    /// with 26ai; python-oracledb does the same). A plain temporary LOB is gone
+    /// with the first request, although later rows may refer to it: it is
+    /// freed once, when the cursor is closed.
+    /// </summary>
     private void FreeLob(object? value)
     {
-        if (value is PrefetchedLob lob)
-            LobOperations.FreeTemp(session, lob.Locator);
+        if (value is not PrefetchedLob { Locator: var lob } || !LobOperations.IsTemp(lob))
+            return;
+        if (LobOperations.IsAbstract(lob))
+            LobOperations.FreeTemp(session, lob);
+        else if (BoundLobs?.Contains(lob) != true)
+            (_heldLobs ??= new HashSet<LobLocator>(LobIdentity.Instance)).Add(lob);
     }
 
     /// <summary>Forgets all rows but keeps a copy of one, for <see cref="RepeatPrevious"/>.</summary>
@@ -126,6 +144,10 @@ internal sealed class RowBuffer(OracleSession session)
             FreeLob(value);
         Array.Clear(_previousObjects);
         Reset(0);
+        foreach (var lob in _heldLobs ?? [])
+            LobOperations.FreeTemp(session, lob);
+        _heldLobs = null;
+        BoundLobs = null;
     }
 
     /// <summary>Starts writing a row.</summary>
@@ -334,6 +356,7 @@ internal sealed class CursorState
     private readonly OracleSession _session;
     private readonly int _requestedFetchSize;
     private RowBuffer? _rows;
+    private bool _usesBoundLobs;
 
     /// <param name="session">The session the cursor belongs to.</param>
     /// <param name="statement">The statement being executed.</param>
@@ -360,7 +383,30 @@ internal sealed class CursorState
     /// <summary>The fetch size chosen by the application (0 = adaptive), for the cursors returned by this one.</summary>
     public int RequestedFetchSize => _requestedFetchSize;
 
-    public RowBuffer Rows => _rows ??= _session.RentRowBuffer();
+    public RowBuffer Rows
+    {
+        get
+        {
+            if (_rows is null)
+            {
+                _rows = _session.RentRowBuffer();
+                _rows.BoundLobs = BoundLobs;
+            }
+            return _rows;
+        }
+    }
+
+    /// <summary>The LOBs of the parameters of the command that opened the cursor. Set it before any row is read.</summary>
+    public BoundLobs? BoundLobs { get; init; }
+
+    /// <summary>The cursor stays open after the command: the LOBs of the parameters are needed until its rows are released.</summary>
+    public void KeepBoundLobs()
+    {
+        if (BoundLobs is null || _usesBoundLobs)
+            return;
+        _usesBoundLobs = true;
+        BoundLobs.AddUser();
+    }
 
     /// <summary>Number of rows in <see cref="Rows"/> (current batch).</summary>
     public int BufferRowCount;
@@ -440,6 +486,11 @@ internal sealed class CursorState
         {
             _rows = null;
             _session.ReturnRowBuffer(rows);
+        }
+        if (_usesBoundLobs)
+        {
+            _usesBoundLobs = false;
+            BoundLobs!.RemoveUser();
         }
         BufferRowCount = 0;
         BufferIndex = 0;

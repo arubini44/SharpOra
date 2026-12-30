@@ -514,7 +514,7 @@ internal abstract class MessageWithData : Message
 
     private CursorState CreateCursorFromDescribe(ReadBuffer buf)
     {
-        var child = new CursorState(Session, new Statement { IsQuery = true }, Cursor.RequestedFetchSize);
+        var child = new CursorState(Session, new Statement { IsQuery = true }, Cursor.RequestedFetchSize) { BoundLobs = Cursor.BoundLobs };
         ProcessDescribeInfo(buf, child);
         child.MoreRowsToFetch = true;
         return child;

@@ -350,7 +350,7 @@ public sealed class SharpOraCommand : DbCommand
         Statement? stmt = null;
         CursorState? cursor = null;
         bool readerOwnsStatement = false;
-        List<LobLocator>? tempLobs = null;
+        BoundLobs? boundLobs = null;
         try
         {
             stmt = session.StatementCache.Get(sql, session);
@@ -358,10 +358,10 @@ public sealed class SharpOraCommand : DbCommand
                 return await DescribeAsync(conn, stmt, behavior, async).ConfigureAwait(false);
 
             CheckArrayBind(stmt);
-            cursor = new CursorState(session, stmt, _fetchSize, singleRow: (behavior & CommandBehavior.SingleRow) != 0);
             var binds = BindParameters(stmt, session);
             if (HasLobValues(stmt))
-                await CreateTempLobsAsync(session, stmt, tempLobs = [], async).ConfigureAwait(false);
+                await CreateTempLobsAsync(session, stmt, boundLobs = new BoundLobs(session), async).ConfigureAwait(false);
+            cursor = new CursorState(session, stmt, _fetchSize, singleRow: (behavior & CommandBehavior.SingleRow) != 0) { BoundLobs = boundLobs };
 
             bool autoCommit = conn.Transaction is null && !SuppressAutoCommit && !stmt.IsQuery;
             var message = new ExecuteMessage(session, cursor)
@@ -387,17 +387,20 @@ public sealed class SharpOraCommand : DbCommand
                 await session.ProcessMessageAsync(message, async).ConfigureAwait(false);
             }
 
-            await ApplyOutParametersAsync(session, binds, async).ConfigureAwait(false);
+            await ApplyOutParametersAsync(session, binds, boundLobs, async).ConfigureAwait(false);
 
             SharpOraDataReader reader;
             if (stmt.IsQuery && stmt.FetchVars is not null)
             {
+                cursor.KeepBoundLobs();
                 reader = new SharpOraDataReader(conn, this, cursor, behavior, ownsStatement: true);
                 readerOwnsStatement = true;
             }
             else if (cursor.ImplicitResults is { Count: > 0 } results)
             {
                 // PL/SQL returned result sets with DBMS_SQL.RETURN_RESULT
+                foreach (var result in results)
+                    result.KeepBoundLobs();
                 reader = new SharpOraDataReader(conn, this, results, stmt, behavior);
                 readerOwnsStatement = true;
             }
@@ -414,8 +417,7 @@ public sealed class SharpOraCommand : DbCommand
         }
         finally
         {
-            foreach (var lob in tempLobs ?? [])
-                LobOperations.FreeTemp(session, lob);
+            boundLobs?.RemoveUser();
             if (!readerOwnsStatement)
             {
                 cursor?.ReleaseRows();
@@ -575,7 +577,7 @@ public sealed class SharpOraCommand : DbCommand
     }
 
     /// <summary>Replaces LOB values with temporary LOBs (a variable bound twice is converted once).</summary>
-    private static async ValueTask CreateTempLobsAsync(OracleSession session, Statement stmt, List<LobLocator> tempLobs, bool async)
+    private static async ValueTask CreateTempLobsAsync(OracleSession session, Statement stmt, BoundLobs lobs, bool async)
     {
         foreach (var info in stmt.Binds)
         {
@@ -592,12 +594,12 @@ public sealed class SharpOraCommand : DbCommand
             if (value is null or LobLocator)
                 return value;
             var lob = await LobOperations.CreateTempWithValueAsync(session, m.OraType, m.CsForm, value, async).ConfigureAwait(false);
-            tempLobs.Add(lob);
+            lobs.Add(lob);
             return lob;
         }
     }
 
-    private async ValueTask ApplyOutParametersAsync(OracleSession session, List<(SharpOraParameter Parameter, BindVar Var)> binds, bool async)
+    private async ValueTask ApplyOutParametersAsync(OracleSession session, List<(SharpOraParameter Parameter, BindVar Var)> binds, BoundLobs? boundLobs, bool async)
     {
         foreach (var (p, v) in binds)
         {
@@ -613,7 +615,7 @@ public sealed class SharpOraCommand : DbCommand
                 // DML RETURNING: one value per affected row
                 var values = new object?[list.Count];
                 for (int i = 0; i < list.Count; i++)
-                    values[i] = await ConvertOutValueAsync(session, p, v, list[i], async).ConfigureAwait(false);
+                    values[i] = await ConvertOutValueAsync(session, p, v, list[i], boundLobs, async).ConfigureAwait(false);
                 p.Value = values.Length switch
                 {
                     0 => DBNull.Value,
@@ -623,18 +625,19 @@ public sealed class SharpOraCommand : DbCommand
             }
             else
             {
-                p.Value = await ConvertOutValueAsync(session, p, v, v.OutValue, async).ConfigureAwait(false);
+                p.Value = await ConvertOutValueAsync(session, p, v, v.OutValue, boundLobs, async).ConfigureAwait(false);
             }
         }
     }
 
-    private async ValueTask<object?> ConvertOutValueAsync(OracleSession session, SharpOraParameter p, BindVar v, object? outValue, bool async)
+    private async ValueTask<object?> ConvertOutValueAsync(OracleSession session, SharpOraParameter p, BindVar v, object? outValue, BoundLobs? boundLobs, bool async)
     {
         switch (outValue)
         {
             case null:
                 return DBNull.Value;
             case CursorState child:
+                child.KeepBoundLobs();
                 return new SharpOraDataReader(_connection!, this, child, CommandBehavior.Default, ownsStatement: false, closesCursor: true);
             case LobLocator lob:
                 try
@@ -643,7 +646,8 @@ public sealed class SharpOraCommand : DbCommand
                 }
                 finally
                 {
-                    LobOperations.FreeTemp(session, lob);
+                    if (boundLobs?.Contains(lob) != true)
+                        LobOperations.FreeTemp(session, lob);
                 }
             case string s:
                 return s;

@@ -81,7 +81,10 @@ public sealed class FakeOracleServer : IDisposable
     public ConcurrentQueue<int> ClosedCursors { get; } = new();
 
     /// <summary>Number of temporary LOBs that the client has received or created and not freed.</summary>
-    public int TemporaryLobs => Lobs.Values.Count(lob => lob.Temporary);
+    public int TemporaryLobs => Lobs.Values.Count(lob => lob.Temporary || lob.Abstract);
+
+    /// <summary>The last temporary LOB created by the client, e.g. for a parameter.</summary>
+    public FakeLob? LastCreatedLob { get; internal set; }
 
     internal ConcurrentDictionary<int, FakeLob> Lobs { get; } = new();
     private int _nextLob;
