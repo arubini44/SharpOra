@@ -80,6 +80,9 @@ public sealed class FakeOracleServer : IDisposable
     /// <summary>Server cursors closed by the client.</summary>
     public ConcurrentQueue<int> ClosedCursors { get; } = new();
 
+    /// <summary>Number of temporary LOBs that the client has received or created and not freed.</summary>
+    public int TemporaryLobs => Lobs.Values.Count(lob => lob.Temporary);
+
     internal ConcurrentDictionary<int, FakeLob> Lobs { get; } = new();
     private int _nextLob;
 

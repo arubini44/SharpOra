@@ -428,16 +428,18 @@ public sealed class SharpOraDataReader : DbDataReader
         {
             case null:
                 return null;
+            case PrefetchedLob { Value: { } value }:
+                return value;
             case PrefetchedLob or LobLocator:
                 return ReadLobAsync(ordinal, async: false, CancellationToken.None).GetAwaiter().GetResult();
-            case UnsupportedValue value:
-                throw new NotSupportedException($"Column {ordinal} ('{GetName(ordinal)}'): values of type {value.Metadata.DataTypeName} are not supported.");
-            case var value:
-                return value;
+            case UnsupportedValue unsupported:
+                throw new NotSupportedException($"Column {ordinal} ('{GetName(ordinal)}'): values of type {unsupported.Metadata.DataTypeName} are not supported.");
+            case var other:
+                return other;
         }
     }
 
-    /// <summary>Reads a LOB cell completely and keeps the value in place of the LOB.</summary>
+    /// <summary>Reads a LOB cell completely and keeps the value.</summary>
     private async ValueTask<object> ReadLobAsync(int ordinal, bool async, CancellationToken cancellationToken)
     {
         var rows = _rows!;
@@ -459,12 +461,15 @@ public sealed class SharpOraDataReader : DbDataReader
                 throw translated;
             }
         }
-        rows.ReplaceObject(row, ordinal, value);
+        if (cell is PrefetchedLob whole)
+            whole.SetValue(value); // the LOB itself stays with the row, to be freed with it
+        else
+            rows.ReplaceObject(row, ordinal, value);
         return value;
     }
 
     private bool IsUnreadLob(int ordinal) =>
-        CurrentRow(ordinal).GetObject(_row, ordinal) is PrefetchedLob or LobLocator;
+        CurrentRow(ordinal).GetObject(_row, ordinal) is PrefetchedLob { Value: null } or LobLocator;
 
     /// <summary>Reads the value asynchronously: LOBs larger than the prefetched part are read with asynchronous I/O.</summary>
     public override Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken)

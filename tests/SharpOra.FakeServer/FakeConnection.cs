@@ -695,7 +695,7 @@ internal sealed class FakeConnection(FakeOracleServer server, Socket socket)
         }
 
         static bool Same(object? a, object? b) =>
-            a is byte[] x && b is byte[] y ? x.AsSpan().SequenceEqual(y) : a is null && b is null;
+            a is byte[] x && b is byte[] y ? x.AsSpan().SequenceEqual(y) : a is null or FakeLob && ReferenceEquals(a, b);
     }
 
     private void WriteValue(TtcWriter w, FakeColumn column, object? value)
@@ -749,7 +749,10 @@ internal sealed class FakeConnection(FakeOracleServer server, Socket socket)
         var locator = new byte[40];
         BinaryPrimitives.WriteInt32BigEndian(locator.AsSpan(20), server.Register(lob));
         if (lob.Temporary)
+        {
             locator[7] |= 1;
+            Interlocked.Increment(ref lob.References);
+        }
         return locator;
     }
 
@@ -777,7 +780,13 @@ internal sealed class FakeConnection(FakeOracleServer server, Socket socket)
             _in.Int();
         }
         for (; size > 0; size -= 40)
-            server.Lobs.TryRemove(LobId(_in.Raw(40)), out _);
+        {
+            int id = LobId(_in.Raw(40));
+            if (!server.Lobs.TryGetValue(id, out var lob) || !lob.Temporary)
+                server.Errors.Enqueue($"The client freed LOB {id}, which is not a temporary LOB (any more).");
+            else if (Interlocked.Decrement(ref lob.References) == 0)
+                server.Lobs.TryRemove(id, out _);
+        }
     }
 
     private void Lob()

@@ -125,6 +125,63 @@ public class LobProtocolTests : FakeServerTest
         AssertUsable(conn);
     }
 
+    public static TheoryData<bool, bool, int, int> FetchedTemporaryLobs
+    {
+        get
+        {
+            var data = new TheoryData<bool, bool, int, int>();
+            foreach (bool async in (ReadOnlySpan<bool>)[false, true])
+            {
+                foreach (bool compress in (ReadOnlySpan<bool>)[false, true])
+                {
+                    foreach (int rowsToRead in (ReadOnlySpan<int>)[40, 17, 0])
+                    {
+                        data.Add(async, compress, rowsToRead, 0);
+                        data.Add(async, compress, rowsToRead, 100);
+                    }
+                }
+            }
+            return data;
+        }
+    }
+
+    /// <summary>
+    /// The LOBs returned by functions like to_clob are temporary: they fill
+    /// the temporary tablespace until the client frees them, but not before
+    /// the last row that uses them has been left behind.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(FetchedTemporaryLobs))]
+    public async Task Fetched_temporary_lobs_are_freed(bool async, bool compress, int rowsToRead, int pieceSize)
+    {
+        const int Rows = 40;
+        Server.LobPrefetch = 10;
+        Server.SendPieceSize = pieceSize; // rows are parsed again when the rest of them arrives
+        // each value is repeated 5 times, also across the batches of 7 rows
+        var temporary = Enumerable.Range(0, Rows / 5).Select(i => new FakeLob { Type = FakeType.Clob, Text = MixedText(50 + i), Temporary = true }).ToArray();
+        var stored = new FakeLob { Type = FakeType.Blob, Bytes = Pattern(50) };
+        Server.Query("select to_clob(x), b from t", new FakeQuery
+        {
+            Columns = [new("C", FakeType.Clob), new("B", FakeType.Blob)],
+            RowCount = Rows,
+            Row = i => [temporary[i / 5], stored],
+            CompressDuplicates = compress,
+        });
+        using var conn = Open();
+        using (var cmd = new SharpOraCommand("select to_clob(x), b from t", conn) { FetchSize = 7 })
+        using (var reader = async ? await cmd.ExecuteReaderAsync(Token) : cmd.ExecuteReader())
+        {
+            for (int i = 0; i < rowsToRead; i++)
+            {
+                Assert.True(async ? await reader.ReadAsync(Token) : reader.Read());
+                Assert.Equal(temporary[i / 5].Text, async ? await reader.GetFieldValueAsync<string>(0, Token) : reader.GetString(0));
+                Assert.Equal(stored.Bytes, reader.GetValue(1));
+            }
+        }
+        AssertUsable(conn); // carries the last requests to free
+        Assert.Equal(0, Server.TemporaryLobs);
+    }
+
     [Fact]
     public async Task Scalar_lob_is_read_with_asynchronous_calls()
     {

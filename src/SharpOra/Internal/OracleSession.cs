@@ -876,17 +876,16 @@ internal sealed class OracleSession : IDisposable
     // row storage, reused by the cursors of the session
     // ------------------------------------------------------------------
 
-    public RowBuffer RentRowBuffer() => Interlocked.Exchange(ref _spareRows, null) ?? new RowBuffer();
+    public RowBuffer RentRowBuffer() => Interlocked.Exchange(ref _spareRows, null) ?? new RowBuffer(this);
 
     public void ReturnRowBuffer(RowBuffer rows)
     {
+        rows.Clear();
         if (rows.Capacity > 8 * 1024 * 1024)
             return; // exceptionally large rows
-        rows.Clear();
         Interlocked.Exchange(ref _spareRows, rows);
     }
 
-    /// <summary>Logs off and closes the socket. Errors are swallowed: the session is going away anyway.</summary>
     /// <summary>
     /// Logs off and closes the socket. If another thread is using the session
     /// its call fails; a server that does not answer is not waited for long.

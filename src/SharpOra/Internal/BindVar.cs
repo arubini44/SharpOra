@@ -17,6 +17,9 @@ internal sealed class LobLocator
     public byte[] Locator { get; set; }
     public ulong Size { get; set; }
     public uint ChunkSize { get; set; }
+
+    /// <summary>The request to free this temporary LOB has been queued: it must be sent only once.</summary>
+    public bool IsFreed { get; set; }
 }
 
 /// <summary>
@@ -27,11 +30,21 @@ internal sealed class LobLocator
 internal sealed class PrefetchedLob(LobLocator locator, byte[] data, ushort charsetId)
 {
     public LobLocator Locator { get; } = locator;
-    public byte[] Data { get; } = data;
+    public byte[] Data { get; private set; } = data;
     public ushort CharsetId { get; } = charsetId;
 
     /// <summary>The prefetched characters of a CLOB, once decoded.</summary>
     public string? Text { get; set; }
+
+    /// <summary>The whole value (string or byte[]), once it has been read.</summary>
+    public object? Value { get; private set; }
+
+    public void SetValue(object value)
+    {
+        Value = value;
+        Data = [];
+        Text = null;
+    }
 }
 
 /// <summary>A value that is not NULL but of a type the driver cannot decode.</summary>

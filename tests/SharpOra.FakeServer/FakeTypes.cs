@@ -35,6 +35,13 @@ public sealed class FakeLob
     private readonly MemoryStream _bytes = new();
     private readonly StringBuilder _text = new();
 
+    /// <summary>
+    /// How many times a temporary LOB has been sent and not freed yet. A real
+    /// server (seen with 26ai) sends the same LOB in several cells and keeps it
+    /// until every one of them has been freed.
+    /// </summary>
+    internal int References;
+
     public byte Type { get; init; }
     public bool Temporary { get; init; }
 

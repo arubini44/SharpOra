@@ -258,11 +258,12 @@ internal static class LobOperations
     public static void FreeTemp(OracleSession session, LobLocator lob)
     {
         var loc = lob.Locator;
-        if (loc.Length <= TnsConst.LobLocOffsetFlag4)
+        if (lob.IsFreed || loc.Length <= TnsConst.LobLocOffsetFlag4)
             return;
         if ((loc[TnsConst.LobLocOffsetFlag1] & TnsConst.LobLocFlagsAbstract) != 0
             || (loc[TnsConst.LobLocOffsetFlag4] & TnsConst.LobLocFlagsTemp) != 0)
         {
+            lob.IsFreed = true;
             session.AddTempLobToClose(loc);
         }
     }

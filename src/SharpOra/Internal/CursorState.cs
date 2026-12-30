@@ -7,9 +7,10 @@ namespace SharpOra.Internal;
 /// byte arena (the value exactly as received), decoded only on access.
 /// Cells that are not plain bytes (rowids, LOBs, nested cursors) are kept as
 /// objects. Rows are written one at a time, in order; buffers are reused by the
-/// cursors of a session.
+/// cursors of a session. A query can return temporary LOBs: the database keeps
+/// them until it is told that their rows are gone.
 /// </summary>
-internal sealed class RowBuffer
+internal sealed class RowBuffer(OracleSession session)
 {
     private const int NullCell = -1;
     private const int ObjectCell = -2;
@@ -42,10 +43,23 @@ internal sealed class RowBuffer
     /// <summary>Forgets all rows and prepares for rows with the given number of columns.</summary>
     public void Reset(int columns)
     {
+        foreach (var value in _objects)
+            FreeLob(value);
+        StartRows(columns);
+    }
+
+    private void StartRows(int columns)
+    {
         _columns = columns;
         _used = 0;
         _rowStart = 0;
         Array.Clear(_objects);
+    }
+
+    private void FreeLob(object? value)
+    {
+        if (value is PrefetchedLob lob)
+            LobOperations.FreeTemp(session, lob.Locator);
     }
 
     /// <summary>Forgets all rows but keeps a copy of one, for <see cref="RepeatPrevious"/>.</summary>
@@ -66,6 +80,18 @@ internal sealed class RowBuffer
             _previousData = new byte[Math.Max(size, 64)];
         if (hasObjects && _previousObjects.Length < _columns)
             _previousObjects = new object?[_columns];
+        // rows with the same value share the object: the ones of the row that is kept stay
+        for (int i = 0; i < _previousObjects.Length && i < _columns; i++)
+        {
+            if (_objects.Length == 0 || !ReferenceEquals(_previousObjects[i], _objects[start + i]))
+                FreeLob(_previousObjects[i]);
+            _previousObjects[i] = null;
+        }
+        for (int i = 0; i < _objects.Length; i++)
+        {
+            if (_objects[i] is PrefetchedLob && !ReferenceEquals(_objects[i], _objects[start + i % _columns]))
+                FreeLob(_objects[i]);
+        }
         size = 0;
         for (int i = 0; i < _columns; i++)
         {
@@ -82,14 +108,16 @@ internal sealed class RowBuffer
             }
             _previousCells[i] = cell;
         }
-        Reset(_columns);
+        StartRows(_columns);
     }
 
     /// <summary>Drops references to objects before the buffer is kept for another cursor.</summary>
     public void Clear()
     {
-        Reset(0);
+        foreach (var value in _previousObjects)
+            FreeLob(value);
         Array.Clear(_previousObjects);
+        Reset(0);
     }
 
     /// <summary>Starts writing a row.</summary>
@@ -118,7 +146,7 @@ internal sealed class RowBuffer
 
     public void SetObject(int col, object? value) => SetObjectAt(_rowStart + col, value);
 
-    /// <summary>Replaces the object of a cell that has already been written (a LOB once it has been read).</summary>
+    /// <summary>Replaces the object of a cell that has already been written (a BFILE once it has been read).</summary>
     public void ReplaceObject(int row, int col, object value) => SetObjectAt(row * _columns + col, value);
 
     private void SetObjectAt(int cell, object? value)
