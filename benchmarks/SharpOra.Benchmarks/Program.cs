@@ -13,6 +13,8 @@ using SharpOra.FakeServer;
 
 const string Mixed = "select mixed";
 const string Wide = "select wide";
+const string Repeated = "select repeated";
+const string Many = "select many columns";
 const string Point = "select point where id = :id and name = :name";
 const string Insert = "insert into t values (:id, :name, :amount, :created, :note)";
 const string LobQuery = "select lob";
@@ -51,6 +53,9 @@ try
     Measure("rows: default fetch size, sync", 300_000, () => ReadTyped(conn, Mixed, 0));
     Measure("wide rows (2 KB text), sync", 30_000, () => ReadWide(conn));
     await MeasureAsync("wide rows (2 KB text), async", 30_000, () => ReadWideAsync(conn));
+    Measure("repeated values, typed getters", 300_000, () => ReadRepeated(conn, boxed: false));
+    Measure("repeated values, boxed", 300_000, () => ReadRepeated(conn, boxed: true));
+    Measure("40 columns by name", 30_000, () => ReadByName(conn));
     Measure("point query, 2 binds, sync", 20_000, () => PointQueries(conn, 20_000));
     await MeasureAsync("point query, 2 binds, async", 20_000, () => PointQueriesAsync(conn, 20_000));
     Measure("single-row insert, 5 binds", 20_000, () => Inserts(conn, 20_000));
@@ -173,6 +178,36 @@ static void ReadWide(SharpOraConnection conn)
     long check = 0;
     while (r.Read())
         check += r.GetInt32(0) + r.GetString(1).Length;
+    Check(check);
+}
+
+static void ReadRepeated(SharpOraConnection conn, bool boxed)
+{
+    using var cmd = new SharpOraCommand(Repeated, conn) { FetchSize = 1000 };
+    using var r = cmd.ExecuteReader();
+    long check = 0;
+    var values = new object[r.FieldCount];
+    while (r.Read())
+    {
+        if (boxed)
+            check += r.GetValues(values);
+        else
+            check += r.GetInt32(0) + r.GetString(1).Length + r.GetString(2).Length + r.GetDateTime(3).Day + r.GetInt32(4);
+    }
+    Check(check);
+}
+
+static void ReadByName(SharpOraConnection conn)
+{
+    using var cmd = new SharpOraCommand(Many, conn) { FetchSize = 1000 };
+    using var r = cmd.ExecuteReader();
+    var names = Enumerable.Range(0, r.FieldCount).Select(i => r.GetName(i).ToLowerInvariant()).ToArray();
+    long check = 0;
+    while (r.Read())
+    {
+        foreach (var name in names)
+            check += r.GetOrdinal(name);
+    }
     Check(check);
 }
 
@@ -306,6 +341,33 @@ static void Register(FakeOracleServer fake)
         RowCount = 30_000,
         Row = i => wide[i % wide.Length],
         CachePeriod = wide.Length,
+    });
+
+    // rows sorted by customer: a server sends the values that change only
+    var repeated = new object?[2000][];
+    for (int i = 0; i < repeated.Length; i++)
+    {
+        repeated[i] =
+        [
+            Wire.Number(i), Wire.Text("Customer number " + (i / 20)), Wire.Text(i / 50 % 2 == 0 ? "Delivered to the customer" : "Waiting for payment"),
+            Wire.Date(new DateTime(2020, 1, 1).AddDays(i / 20)), Wire.Number(i / 100),
+        ];
+    }
+    fake.Query(Repeated, new FakeQuery
+    {
+        Columns = [new("ID", FakeType.Number), new("CUSTOMER", FakeType.Varchar, 100), new("STATUS", FakeType.Varchar, 100), new("ORDER_DATE", FakeType.Date), new("AGENT", FakeType.Number)],
+        RowCount = 300_000,
+        Row = i => repeated[i % repeated.Length],
+        CachePeriod = repeated.Length,
+        CompressDuplicates = true,
+    });
+    var many = Enumerable.Range(0, 40).Select(i => (object?)Wire.Number(i)).ToArray();
+    fake.Query(Many, new FakeQuery
+    {
+        Columns = [.. Enumerable.Range(0, 40).Select(i => new FakeColumn($"SOME_COLUMN_{i}", FakeType.Number))],
+        RowCount = 30_000,
+        Row = _ => many,
+        CachePeriod = 1000,
     });
 
     fake.Query(LobQuery, FakeQuery.Create([new("B", FakeType.Blob)], [new FakeLob { Type = FakeType.Blob, Bytes = new byte[8 * 1024 * 1024] }]));

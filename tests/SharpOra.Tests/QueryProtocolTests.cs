@@ -130,6 +130,113 @@ public class QueryProtocolTests : FakeServerTest
         Assert.Equal(1000, n);
     }
 
+    /// <summary>Rows that repeat a value share the decoded object, whatever is read of the other rows and with which method.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Shared_values_are_the_ones_of_the_row(int seed)
+    {
+        var random = new Random(seed);
+        // runs of random length; a value often comes back after another one
+        var expected = new (int? Number, string? Text, DateTime Date, byte[] Raw)[2000];
+        for (int i = 0; i < expected.Length; i++)
+        {
+            var (number, text, date, raw) = i == 0 ? (0, "", default, []) : expected[i - 1];
+            expected[i] = (
+                i == 0 || random.Next(4) == 0 ? random.Next(5) == 0 ? null : random.Next(100) : number,
+                i == 0 || random.Next(4) == 0 ? random.Next(5) == 0 ? null : "text " + random.Next(100) : text,
+                i == 0 || random.Next(4) == 0 ? new DateTime(2024, 1, 1).AddHours(random.Next(100)) : date,
+                i == 0 || random.Next(4) == 0 ? [1, (byte)random.Next(3)] : raw);
+        }
+        Server.Query("select shared", new FakeQuery
+        {
+            Columns = [new("N", FakeType.Number), new("T", FakeType.Varchar), new("D", FakeType.Date), new("R", FakeType.Raw)],
+            RowCount = expected.Length,
+            Row = i => [expected[i].Number is { } n ? Wire.Number(n) : null, expected[i].Text is { } t ? Wire.Text(t) : null, Wire.Date(expected[i].Date), expected[i].Raw],
+            CompressDuplicates = true,
+        });
+        using var conn = Open();
+        using var cmd = new SharpOraCommand("select shared", conn) { FetchSize = 150 };
+        using var reader = cmd.ExecuteReader();
+        int shared = 0;
+        object? previous = null;
+        for (int i = 0; i < expected.Length; i++)
+        {
+            Assert.True(reader.Read());
+            var (number, text, date, raw) = expected[i];
+            if (random.Next(3) > 0)
+                Assert.Equal(number is null ? DBNull.Value : (decimal)number, reader.GetValue(0));
+            if (random.Next(3) > 0 && number is not null)
+                Assert.Equal(number, reader.GetInt32(0));
+            object? current = random.Next(4) switch
+            {
+                0 => null,
+                1 when text is not null => reader.GetString(1),
+                2 => reader.GetFieldValue<string?>(1),
+                _ => reader.GetValue(1),
+            };
+            if (current is not null and not DBNull)
+                Assert.Equal(text, current);
+            if (current is string && ReferenceEquals(previous, current))
+                shared++;
+            previous = current;
+            if (random.Next(3) > 0)
+                Assert.Equal(date, reader.GetValue(2));
+            // arrays can be changed by the application: never shared
+            var bytes = (byte[])reader.GetValue(3);
+            Assert.Equal(raw, bytes);
+            bytes[1] = 99;
+        }
+        Assert.False(reader.Read());
+        Assert.InRange(shared, 100, expected.Length);
+    }
+
+    [Fact]
+    public void Columns_are_found_by_name()
+    {
+        string[] names = ["ID", "NAME", "Id", "ID", "Mixed", "name", "LAST"];
+        Server.Query("select names", new FakeQuery
+        {
+            Columns = [.. names.Select(n => new FakeColumn(n, FakeType.Number))],
+            RowCount = 1,
+            Row = _ => [.. Enumerable.Range(0, names.Length).Select(i => Wire.Number(i))],
+        });
+        // no names that differ by case only
+        Server.Query("select simple names", FakeQuery.Create([new("ID", FakeType.Number), new("NAME", FakeType.Number), new("ID", FakeType.Number)], [Wire.Number(0), Wire.Number(1), Wire.Number(2)]));
+        using var conn = Open();
+        for (int execution = 0; execution < 3; execution++)
+        {
+            using (var cmd = new SharpOraCommand("select names", conn))
+            using (var reader = cmd.ExecuteReader())
+            {
+                Assert.True(reader.Read());
+                for (int pass = 0; pass < 4; pass++)
+                {
+                    Assert.Equal(0, reader.GetOrdinal("ID"));       // the first one with exactly this name
+                    Assert.Equal(2, reader.GetOrdinal("Id"));
+                    Assert.Equal(0, reader.GetOrdinal("id"));       // or else the first one that differs by case
+                    Assert.Equal(5, reader.GetOrdinal("name"));
+                    Assert.Equal(1, reader.GetOrdinal("Name"));
+                    Assert.Equal(4m, reader["MIXED"]);
+                    Assert.Equal(6m, reader["last"]);
+                    Assert.Throws<IndexOutOfRangeException>(() => reader.GetOrdinal("missing"));
+                }
+            }
+            using (var cmd = new SharpOraCommand("select simple names", conn))
+            using (var reader = cmd.ExecuteReader())
+            {
+                for (int pass = 0; pass < 4; pass++)
+                {
+                    Assert.Equal(0, reader.GetOrdinal("id"));
+                    Assert.Equal(1, reader.GetOrdinal("NAME"));
+                    Assert.Equal(1, reader.GetOrdinal("name"));
+                    Assert.Throws<IndexOutOfRangeException>(() => reader.GetOrdinal("i"));
+                }
+            }
+        }
+    }
+
     private void Numbers(string sql, int count, int textSize = 0) => Server.Query(sql, new FakeQuery
     {
         Columns = [new("N", FakeType.Number), new("T", FakeType.Varchar)],

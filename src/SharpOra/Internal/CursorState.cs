@@ -34,6 +34,12 @@ internal sealed class RowBuffer(OracleSession session)
     private Cell[] _previousCells = [];
     private object?[] _previousObjects = [];
 
+    // per column, the last decoded value that is shared by several rows
+    private (int Offset, object? Value)[] _shared = [];
+
+    /// <summary>Some rows of this batch share a value: only then is <see cref="GetShared"/> worth a call.</summary>
+    public bool HasRepeats { get; private set; }
+
     /// <summary>Bytes used in the arena.</summary>
     public int Used { get => _used; set => _used = value; }
 
@@ -54,6 +60,8 @@ internal sealed class RowBuffer(OracleSession session)
         _used = 0;
         _rowStart = 0;
         Array.Clear(_objects);
+        Array.Clear(_shared);
+        HasRepeats = false;
     }
 
     private void FreeLob(object? value)
@@ -170,6 +178,7 @@ internal sealed class RowBuffer(OracleSession session)
             SetObject(col, _objects[source]);
         else
             _cells[_rowStart + col] = _cells[source];
+        HasRepeats = true;
     }
 
     /// <summary>The column has the same value as in the row kept by <see cref="ResetKeeping"/>.</summary>
@@ -185,6 +194,40 @@ internal sealed class RowBuffer(OracleSession session)
         else
             SetBytes(col, _previousData.AsSpan(cell.Offset, cell.Length));
     }
+
+    /// <summary>
+    /// The value given to <see cref="Share"/> for the previous row when this
+    /// cell repeats it. Sorted results are full of repeated values, and the
+    /// server sends each of them once: there is no need to decode, and to
+    /// allocate, a string or a boxed number for every row.
+    /// </summary>
+    public object? GetShared(int row, int col)
+    {
+        if (row == 0)
+            return null;
+        int cell = row * _columns + col;
+        ref readonly var current = ref _cells[cell];
+        // different values never have the same place in the arena
+        return current.Length > 0 && IsSame(current, _cells[cell - _columns]) && col < _shared.Length && _shared[col].Offset == current.Offset
+            ? _shared[col].Value
+            : null;
+    }
+
+    /// <summary>Keeps the decoded value (which must be immutable) of a cell if the next row repeats it.</summary>
+    public void Share(int row, int col, object value)
+    {
+        int cell = row * _columns + col;
+        int next = cell + _columns;
+        ref readonly var current = ref _cells[cell];
+        // cells after the last row have old content: at worst a value is kept for nothing
+        if (current.Length <= 0 || next >= _cells.Length || !IsSame(current, _cells[next]))
+            return;
+        if (_shared.Length < _columns)
+            Array.Resize(ref _shared, _columns);
+        _shared[col] = (current.Offset, value);
+    }
+
+    private static bool IsSame(in Cell a, in Cell b) => a.Offset == b.Offset && a.Length == b.Length;
 
     public bool IsNull(int row, int col) => _cells[row * _columns + col].Length == NullCell;
 
@@ -227,6 +270,56 @@ internal sealed class FetchVar
 
     /// <summary>Metadata sent in a define request (sizes finalized).</summary>
     public ColumnMetadata Define { get; }
+}
+
+/// <summary>Finds columns by name. It is kept with the statement, to be reused by its next executions.</summary>
+internal sealed class ColumnNames(FetchVar[] columns)
+{
+    private Dictionary<string, int>? _ordinals;
+    private int _searches;
+    private bool _hasNamesThatDifferByCase;
+
+    public FetchVar[] Columns => columns;
+
+    /// <summary>
+    /// The first column with this name, or else the first one with a name that
+    /// differs by case only; -1 if there is none.
+    /// </summary>
+    public int Find(string name)
+    {
+        // a dictionary is worth its cost only for more than one row
+        if (_ordinals is null && _searches++ >= columns.Length)
+            BuildOrdinals();
+        if (_ordinals is null || _hasNamesThatDifferByCase)
+            return Search(name);
+        return _ordinals.TryGetValue(name, out int ordinal) ? ordinal : -1;
+    }
+
+    private void BuildOrdinals()
+    {
+        _ordinals = new Dictionary<string, int>(columns.Length, StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < columns.Length; i++)
+        {
+            var name = columns[i].Described.Name;
+            if (!_ordinals.TryAdd(name, i) && !string.Equals(columns[_ordinals[name]].Described.Name, name, StringComparison.Ordinal))
+                _hasNamesThatDifferByCase = true;
+        }
+    }
+
+    private int Search(string name)
+    {
+        for (int i = 0; i < columns.Length; i++)
+        {
+            if (string.Equals(columns[i].Described.Name, name, StringComparison.Ordinal))
+                return i;
+        }
+        for (int i = 0; i < columns.Length; i++)
+        {
+            if (string.Equals(columns[i].Described.Name, name, StringComparison.OrdinalIgnoreCase))
+                return i;
+        }
+        return -1;
+    }
 }
 
 /// <summary>The execution state of a statement: fetched rows and counters (python-oracledb's cursor impl).</summary>

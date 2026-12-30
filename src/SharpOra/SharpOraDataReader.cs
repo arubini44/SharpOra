@@ -31,6 +31,7 @@ public sealed class SharpOraDataReader : DbDataReader
 
     // the current batch: refreshed after every fetch, cleared on close
     private FetchVar[] _vars = [];
+    private ColumnNames? _names;
     private RowBuffer? _rows;
     private int _row = -1;
     private bool _closed;
@@ -81,6 +82,7 @@ public sealed class SharpOraDataReader : DbDataReader
     private void RefreshBatch()
     {
         _vars = _cursor?.Statement.FetchVars ?? [];
+        _names = null;
         _rows = _cursor?.Rows;
     }
 
@@ -332,18 +334,19 @@ public sealed class SharpOraDataReader : DbDataReader
     public override int GetOrdinal(string name)
     {
         ArgumentNullException.ThrowIfNull(name);
-        var vars = _vars;
-        for (int i = 0; i < vars.Length; i++)
-        {
-            if (string.Equals(vars[i].Described.Name, name, StringComparison.Ordinal))
-                return i;
-        }
-        for (int i = 0; i < vars.Length; i++)
-        {
-            if (string.Equals(vars[i].Described.Name, name, StringComparison.OrdinalIgnoreCase))
-                return i;
-        }
-        throw new IndexOutOfRangeException($"Column '{name}' not found.");
+        int ordinal = (_names ??= GetColumnNames()).Find(name);
+        return ordinal >= 0 ? ordinal : throw new IndexOutOfRangeException($"Column '{name}' not found.");
+    }
+
+    private ColumnNames GetColumnNames()
+    {
+        var statement = _cursor?.Statement;
+        if (statement?.ColumnNames is { } known && ReferenceEquals(known.Columns, _vars))
+            return known;
+        var names = new ColumnNames(_vars);
+        if (statement is not null && ReferenceEquals(statement.FetchVars, _vars))
+            statement.ColumnNames = names;
+        return names;
     }
 
     /// <summary>The Oracle type name of the column (e.g. "VARCHAR2", "NUMBER", "CLOB").</summary>
@@ -524,10 +527,22 @@ public sealed class SharpOraDataReader : DbDataReader
             return DBNull.Value;
         return ObjectCell(ordinal) switch
         {
+            null when rows.HasRepeats => DecodeShared(rows, ordinal),
             null => ValueDecoder.Decode(_vars[ordinal].Fetch, Raw(ordinal, out _), Session),
             CursorState child => new SharpOraDataReader(_connection, _command, child, CommandBehavior.Default, ownsStatement: false, parent: this),
             var value => value,
         };
+    }
+
+    /// <summary>Decodes a value; rows that repeat it get the same object.</summary>
+    private object DecodeShared(RowBuffer rows, int ordinal)
+    {
+        if (rows.GetShared(_row, ordinal) is { } shared)
+            return shared;
+        var value = ValueDecoder.Decode(_vars[ordinal].Fetch, Raw(ordinal, out _), Session);
+        if (value is not byte[]) // the application may change it
+            rows.Share(_row, ordinal, value);
+        return value;
     }
 
     /// <inheritdoc />
@@ -547,7 +562,14 @@ public sealed class SharpOraDataReader : DbDataReader
         switch (oraType)
         {
             case OraType.Varchar or OraType.Char or OraType.Long:
-                return DecodeText(ordinal, raw);
+                var rows = _rows!;
+                if (!rows.HasRepeats)
+                    return DecodeText(ordinal, raw);
+                if (rows.GetShared(_row, ordinal) is string shared)
+                    return shared;
+                var text = DecodeText(ordinal, raw);
+                rows.Share(_row, ordinal, text);
+                return text;
             case OraType.Number or OraType.BinaryInteger:
                 return OracleNumberCodec.DecodeToString(raw, out _);
             default:
@@ -736,7 +758,14 @@ public sealed class SharpOraDataReader : DbDataReader
 
     /// <summary>Returns a read-only stream over a RAW, LONG RAW or BLOB value.</summary>
     public override Stream GetStream(int ordinal) =>
-        new MemoryStream(BinaryValue(ordinal, typeof(Stream)).ToArray(), writable: false);
+        new MemoryStream(BinaryArray(ordinal, typeof(Stream)), writable: false);
+
+    /// <summary>The value as an array: for a BLOB the one that was read, which can be large, for the others a copy.</summary>
+    private byte[] BinaryArray(int ordinal, Type target)
+    {
+        _ = Raw(ordinal, out byte oraType);
+        return oraType is OraType.Blob or OraType.Bfile ? (byte[])ObjectCell(ordinal)! : BinaryValue(ordinal, target).ToArray();
+    }
 
     private ReadOnlySpan<byte> BinaryValue(int ordinal, Type target)
     {
@@ -805,7 +834,7 @@ public sealed class SharpOraDataReader : DbDataReader
 
         object value;
         if (typeof(T) == typeof(string)) value = GetString(ordinal);
-        else if (typeof(T) == typeof(byte[])) value = BinaryValue(ordinal, typeof(T)).ToArray();
+        else if (typeof(T) == typeof(byte[])) value = BinaryArray(ordinal, typeof(T));
         else if (typeof(T) == typeof(Stream)) value = GetStream(ordinal);
         else if (typeof(T) == typeof(TextReader)) value = GetTextReader(ordinal);
         else if (typeof(T) == typeof(SharpOraDataReader) || typeof(T) == typeof(DbDataReader)) value = GetDataReader(ordinal);

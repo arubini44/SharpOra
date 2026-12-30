@@ -56,6 +56,9 @@ internal sealed class Statement
 
     public ColumnMetadata[]? FetchMetadata;
     public FetchVar[]? FetchVars;
+
+    /// <summary>The search by name for <see cref="FetchVars"/>, once a reader has needed it.</summary>
+    public ColumnNames? ColumnNames;
     public bool Executed;
     public bool BindsChanged;
     public bool HasInOutBinds;
