@@ -86,8 +86,39 @@ public sealed class SharpOraConnection : DbConnection
 
     internal SharpOraTransaction? Transaction { get; set; }
 
-    /// <summary>The reader currently open on this connection, if any.</summary>
-    internal SharpOraDataReader? OpenReader { get; set; }
+    // The readers to close with the connection. Any number of them can be open:
+    // each has its own server cursor and rows, and only the round trips take
+    // turns. Nested cursors are not here, they end with their parent.
+    private readonly List<SharpOraDataReader> _readers = [];
+
+    internal void AddReader(SharpOraDataReader reader)
+    {
+        lock (_readers)
+            _readers.Add(reader);
+    }
+
+    internal void RemoveReader(SharpOraDataReader reader)
+    {
+        lock (_readers)
+        {
+            // most often the last one opened is the first one closed
+            int index = _readers.LastIndexOf(reader);
+            if (index >= 0)
+                _readers.RemoveAt(index);
+        }
+    }
+
+    private SharpOraDataReader[] TakeReaders()
+    {
+        lock (_readers)
+        {
+            if (_readers.Count == 0)
+                return [];
+            var readers = _readers.ToArray();
+            _readers.Clear();
+            return readers;
+        }
+    }
 
     /// <inheritdoc />
     public override void Open() => OpenAsync(async: false, CancellationToken.None).GetAwaiter().GetResult();
@@ -142,12 +173,9 @@ public sealed class SharpOraConnection : DbConnection
     {
         if (_state == ConnectionState.Closed)
             return;
-        if (OpenReader is { } reader)
-        {
-            // release the reader's cursor while the session is still attached
-            OpenReader = null;
+        // release the cursors of the readers while the session is still attached
+        foreach (var reader in TakeReaders())
             reader.CloseFromConnection();
-        }
         var session = _session;
         _session = null;
         if (Transaction is { } tx)
@@ -217,7 +245,6 @@ public sealed class SharpOraConnection : DbConnection
     {
         cancellationToken.ThrowIfCancellationRequested();
         var session = Session;
-        CheckNoOpenReader();
         using var operation = session.BeginOperation(this, cancellationToken);
         try
         {
@@ -273,12 +300,6 @@ public sealed class SharpOraConnection : DbConnection
         var tx = new SharpOraTransaction(this, isolationLevel);
         Transaction = tx;
         return tx;
-    }
-
-    internal void CheckNoOpenReader()
-    {
-        if (OpenReader is { IsClosed: false })
-            throw new InvalidOperationException("There is already an open DataReader associated with this connection which must be closed first.");
     }
 
     /// <summary>Closes all idle pooled connections for this connection's connection string.</summary>

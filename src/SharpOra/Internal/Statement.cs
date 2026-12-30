@@ -450,41 +450,46 @@ internal sealed class StatementCache
     private readonly Dictionary<string, LinkedListNode<Statement>> _map = new(StringComparer.Ordinal);
     private readonly LinkedList<Statement> _lru = new();
 
+    // a reader may be closed while another thread uses the session
+    private readonly Lock _lock = new();
+
     /// <summary>Maximum number of cached statements; lowering it evicts the least recently used ones.</summary>
     public int MaxSize { get; private set; } = 20;
 
     public void SetMaxSize(int value, OracleSession session)
     {
-        MaxSize = Math.Max(0, value);
-        EvictOverflow(session);
+        lock (_lock)
+        {
+            MaxSize = Math.Max(0, value);
+            EvictOverflow(session);
+        }
     }
 
     public Statement Get(string sql, OracleSession session)
     {
-        if (_map.TryGetValue(sql, out var node))
+        lock (_lock)
         {
-            var cached = node.Value;
-            if (cached.InUse)
+            if (_map.TryGetValue(sql, out var node))
             {
-                var copy = cached.Copy();
-                copy.InUse = true;
-                return copy;
+                var cached = node.Value;
+                _lru.Remove(node);
+                _lru.AddLast(node);
+                // the same text is still being read by another reader: it needs its own cursor
+                var available = cached.InUse ? cached.Copy() : cached;
+                available.InUse = true;
+                return available;
             }
-            _lru.Remove(node);
-            _lru.AddLast(node);
-            cached.InUse = true;
-            return cached;
-        }
 
-        var stmt = Statement.Prepare(sql);
-        if (!stmt.IsDdl && MaxSize > 0)
-        {
-            stmt.ReturnToCache = true;
-            _map[sql] = _lru.AddLast(stmt);
-            EvictOverflow(session);
+            var stmt = Statement.Prepare(sql);
+            stmt.InUse = true;
+            if (!stmt.IsDdl && MaxSize > 0)
+            {
+                stmt.ReturnToCache = true;
+                _map[sql] = _lru.AddLast(stmt);
+                EvictOverflow(session);
+            }
+            return stmt;
         }
-        stmt.InUse = true;
-        return stmt;
     }
 
     private void EvictOverflow(OracleSession session)
@@ -504,11 +509,26 @@ internal sealed class StatementCache
 
     public void Return(Statement stmt, OracleSession session)
     {
-        foreach (var b in stmt.Binds)
-            b.Var = null;
-        stmt.InUse = false;
-        if (!stmt.ReturnToCache && !stmt.IsNested)
+        lock (_lock)
+        {
+            foreach (var b in stmt.Binds)
+                b.Var = null;
+            stmt.InUse = false;
+            if (stmt.ReturnToCache || stmt.IsNested)
+                return;
+            if (stmt.CursorId != 0 && _map.TryGetValue(stmt.Sql, out var node) && node.Value.InUse)
+            {
+                // A copy made because the cached statement is still being read:
+                // it takes its place, so that the next execution finds a cursor
+                // to use again (a query repeated for each row of itself, as when
+                // walking a tree). The other one is closed when it is returned.
+                node.Value.ReturnToCache = false;
+                node.Value = stmt;
+                stmt.ReturnToCache = true;
+                return;
+            }
             session.AddCursorToClose(stmt.CursorId);
+        }
     }
 
     /// <summary>Closes the cursor on the server but keeps the statement (it will be parsed again).</summary>

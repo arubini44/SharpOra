@@ -742,7 +742,7 @@ internal sealed class OracleSession : IDisposable
         lock (_stateLock)
         {
             if (_busy)
-                throw new InvalidOperationException("The connection is already in use by another operation. A SharpOraConnection does not support concurrent operations: finish or dispose the open reader first.");
+                throw new InvalidOperationException("The connection is already in use by another operation. Several readers can be open on a SharpOraConnection, but it does not support concurrent operations: await each call before the next one, or use a connection per thread.");
             _busy = true;
             _owner = owner;
             _cancelRequested = false;

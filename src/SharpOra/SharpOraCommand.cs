@@ -256,7 +256,6 @@ public sealed class SharpOraCommand : DbCommand
             throw new InvalidOperationException("The connection is not open.");
         if (string.IsNullOrWhiteSpace(_commandText))
             throw new InvalidOperationException("The command text is empty.");
-        conn.CheckNoOpenReader();
         return conn;
     }
 
@@ -395,14 +394,12 @@ public sealed class SharpOraCommand : DbCommand
             {
                 reader = new SharpOraDataReader(conn, this, cursor, behavior, ownsStatement: true);
                 readerOwnsStatement = true;
-                conn.OpenReader = reader;
             }
             else if (cursor.ImplicitResults is { Count: > 0 } results)
             {
                 // PL/SQL returned result sets with DBMS_SQL.RETURN_RESULT
                 reader = new SharpOraDataReader(conn, this, results, stmt, behavior);
                 readerOwnsStatement = true;
-                conn.OpenReader = reader;
             }
             else
             {

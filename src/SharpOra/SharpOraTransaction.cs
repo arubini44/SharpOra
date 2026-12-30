@@ -50,7 +50,6 @@ public sealed class SharpOraTransaction : DbTransaction
         var conn = _connection ?? throw new InvalidOperationException("The transaction has already been committed or rolled back.");
         if (conn.State != ConnectionState.Open)
             throw new InvalidOperationException("The connection is not open.");
-        conn.CheckNoOpenReader();
         // Once sent, a commit is not interrupted: its outcome would be unknown.
         // A rollback always goes through, even with a token that is already
         // cancelled: that may well be the reason for it.

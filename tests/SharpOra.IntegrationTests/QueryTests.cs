@@ -292,21 +292,6 @@ public class QueryTests
 
     [Theory]
     [MemberData(nameof(TestDb.Targets), MemberType = typeof(TestDb))]
-    public void Reader_must_be_closed_before_next_command(string target)
-    {
-        using var conn = TestDb.Open(target);
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "select 1 from dual";
-        using var r = cmd.ExecuteReader();
-        using var cmd2 = conn.CreateCommand();
-        cmd2.CommandText = "select 2 from dual";
-        Assert.Throws<InvalidOperationException>(() => cmd2.ExecuteScalar());
-        r.Close();
-        Assert.Equal(2m, cmd2.ExecuteScalar());
-    }
-
-    [Theory]
-    [MemberData(nameof(TestDb.Targets), MemberType = typeof(TestDb))]
     public void Partially_read_reader_then_reexecute(string target)
     {
         using var conn = TestDb.Open(target);

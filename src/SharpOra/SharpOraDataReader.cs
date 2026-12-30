@@ -16,6 +16,9 @@ namespace SharpOra;
 public sealed class SharpOraDataReader : DbDataReader
 {
     private readonly SharpOraConnection _connection;
+    private readonly OracleSession? _session;       // cursor numbers mean nothing on any other session
+    private readonly SharpOraDataReader? _parent;   // the reader of the row that holds a nested cursor
+    private readonly bool _isRegistered;            // the connection closes this reader
     private readonly SharpOraCommand? _command;
     private readonly CommandBehavior _behavior;
     private readonly bool _ownsStatement;
@@ -34,15 +37,22 @@ public sealed class SharpOraDataReader : DbDataReader
     private bool _readAny;
 
     internal SharpOraDataReader(SharpOraConnection connection, SharpOraCommand? command, CursorState? cursor, CommandBehavior behavior,
-        bool ownsStatement, int recordsAffected = -1, bool closesCursor = false)
+        bool ownsStatement, int recordsAffected = -1, bool closesCursor = false, SharpOraDataReader? parent = null)
     {
         _connection = connection;
+        _session = connection.CurrentSession;
+        _parent = parent;
         _command = command;
         _behavior = behavior;
         _ownsStatement = ownsStatement;
         _recordsAffected = recordsAffected;
         _closesCursor = closesCursor;
         SetCursor(cursor);
+        if (cursor is not null && parent is null)
+        {
+            _isRegistered = true;
+            connection.AddReader(this);
+        }
     }
 
     /// <summary>Creates a reader for the result sets returned by a PL/SQL block.</summary>
@@ -74,7 +84,11 @@ public sealed class SharpOraDataReader : DbDataReader
         _rows = _cursor?.Rows;
     }
 
-    private OracleSession Session => _connection.Session;
+    /// <summary>The connection is still on the session where the cursor was opened.</summary>
+    private bool IsAttached => _session is not null && ReferenceEquals(_connection.CurrentSession, _session);
+
+    private OracleSession Session =>
+        IsAttached ? _session! : throw new ObjectDisposedException(GetType().FullName, "The connection of the reader has been closed.");
 
     /// <inheritdoc />
     public override int FieldCount => _vars.Length;
@@ -83,7 +97,7 @@ public sealed class SharpOraDataReader : DbDataReader
     public override int Depth => 0;
 
     /// <inheritdoc />
-    public override bool IsClosed => _closed;
+    public override bool IsClosed => _closed || _parent is { IsClosed: true };
 
     /// <summary>Rows affected by a DML statement, -1 for queries and other statements.</summary>
     public override int RecordsAffected => _recordsAffected;
@@ -93,7 +107,7 @@ public sealed class SharpOraDataReader : DbDataReader
     {
         get
         {
-            if (_cursor is null || _closed)
+            if (_cursor is null || IsClosed)
                 return false;
             if (_readAny || _cursor.BufferIndex < _cursor.BufferRowCount)
                 return true;
@@ -130,7 +144,9 @@ public sealed class SharpOraDataReader : DbDataReader
     /// <summary>Moves to the next row if that needs no round trip; returns false if it does.</summary>
     private bool TryReadBuffered(out bool result)
     {
-        ObjectDisposedException.ThrowIf(_closed, this);
+        // the database closes a nested cursor when its parent runs again, and
+        // may give its number to another one
+        ObjectDisposedException.ThrowIf(IsClosed, this);
         var cursor = _cursor;
         if (cursor is not null && cursor.BufferIndex < cursor.BufferRowCount)
         {
@@ -188,7 +204,7 @@ public sealed class SharpOraDataReader : DbDataReader
     /// </summary>
     public override bool NextResult()
     {
-        ObjectDisposedException.ThrowIf(_closed, this);
+        ObjectDisposedException.ThrowIf(IsClosed, this);
         ReleaseCursor();
         if (_results is null || (_behavior & CommandBehavior.SingleResult) != 0 || _resultIndex + 1 >= _results.Count)
         {
@@ -246,8 +262,8 @@ public sealed class SharpOraDataReader : DbDataReader
     {
         _closed = true;
         _row = -1;
-        if (ReferenceEquals(_connection.OpenReader, this))
-            _connection.OpenReader = null;
+        if (_isRegistered)
+            _connection.RemoveReader(this);
         ReleaseCursor();
         // result sets that were never reached
         for (int i = _resultIndex + 1; i < _results?.Count; i++)
@@ -255,8 +271,8 @@ public sealed class SharpOraDataReader : DbDataReader
             _cursor = _results[i];
             ReleaseCursor();
         }
-        if (_resultsOwner is not null && _connection.State == ConnectionState.Open)
-            Session.StatementCache.Return(_resultsOwner, Session);
+        if (_resultsOwner is not null && IsAttached)
+            _session!.StatementCache.Return(_resultsOwner, _session);
     }
 
     /// <summary>Gives back what the current cursor holds: its rows, and its statement or server cursor.</summary>
@@ -268,9 +284,9 @@ public sealed class SharpOraDataReader : DbDataReader
         if (cursor is null)
             return;
         cursor.ReleaseRows();
-        if (_connection.State != ConnectionState.Open)
+        if (!IsAttached)
             return;
-        var session = Session;
+        var session = _session!;
         if (_ownsStatement)
         {
             session.StatementCache.Return(cursor.Statement, session);
@@ -509,7 +525,7 @@ public sealed class SharpOraDataReader : DbDataReader
         return ObjectCell(ordinal) switch
         {
             null => ValueDecoder.Decode(_vars[ordinal].Fetch, Raw(ordinal, out _), Session),
-            CursorState child => new SharpOraDataReader(_connection, _command, child, CommandBehavior.Default, ownsStatement: false),
+            CursorState child => new SharpOraDataReader(_connection, _command, child, CommandBehavior.Default, ownsStatement: false, parent: this),
             var value => value,
         };
     }
