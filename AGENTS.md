@@ -106,6 +106,7 @@ ADO.NET base classes, naming as in other managed providers (e.g. Npgsql):
 | `SharpOraConnectionStringBuilder` | `DbConnectionStringBuilder` |
 | `SharpOraFactory` | `DbProviderFactory` (singleton `Instance`) |
 | `SharpOraDataSource` | `DbDataSource` |
+| `SharpOraDataAdapter` | `DbDataAdapter` |
 | `SharpOraException` | `DbException` (`Number` = ORA code, message, error offset when available) |
 | `SharpOraDbType` | enum for `SharpOraParameter.SharpOraDbType` |
 
@@ -146,9 +147,9 @@ Character sets: the client uses AL32UTF8 and the server converts character data.
 6. Pooling and robustness (pool limits and idle timeout, statement cache, `CommandTimeout`, cancellation via break/reset, broken-connection detection, `ClearPool`). **Done.**
 7. Ecosystem (Dapper suite, `DbDataSource` examples, AOT sample, NuGet packaging with Source Link, symbols, README, icon). **In progress.**
 
-Done after milestone 6: array binding (`ArrayBindCount`, input binds of DML only), implicit results (`NextResult`), `CommandBehavior.SchemaOnly`.
+Done after milestone 6: array binding (`ArrayBindCount`, input binds of DML only), implicit results (`NextResult`), `CommandBehavior.SchemaOnly`, several open readers per connection, savepoints, tnsnames.ora, `SharpOraDataAdapter`.
 
-Later / optional: TLS (TCPS) and wallets, NNE (port from go-ora), tnsnames.ora, batching (`DbBatch`), JSON and VECTOR, statement pipelining, streaming LOBs without buffering them.
+Later / optional: TLS (TCPS) and wallets, NNE (port from go-ora), batching (`DbBatch`), JSON and VECTOR, statement pipelining, streaming LOBs without buffering them.
 
 **Out of scope until explicitly decided:** Kerberos/RADIUS/OS authentication, Advanced Queuing, object types/UDTs and collections, XMLType, DRCP, sharding, Application Continuity, EF Core provider, servers before 12.1, 10G-only verifiers.
 
@@ -169,6 +170,8 @@ These invariants live in `OracleSession` and are easy to break:
 - An *operation* (`BeginOperation`) is what the application sees; it makes zero or more *calls* (round trips). A break is sent only while a call is in progress. Sent at any other time, the server would apply it to the next call, which may belong to another user of the pool.
 - A request is serialized completely before anything is sent. If a value cannot be converted, the request is dropped (`WriteBuffer.Abandon`) and the connection stays usable.
 - An error found while *reading* a response must not be thrown in the middle of it: store it (`Message.ValueError`) and raise it once the response has been read. Any exception thrown while reading marks the session as broken.
+- Any number of cursors can be open, but calls take turns. A reader belongs to the session it was created on: cursor numbers are reused, so on any other session it would return somebody else's rows.
+- Temporary LOBs live on the server until the client frees them, and freeing one too early breaks later rows (ORA-22922). The LOBs of parameters (`BoundLobs`) live until the last cursor of the command is closed; the ones in fetched rows are freed by `RowBuffer`.
 - A break that is not answered within `BreakResponseTimeout` closes the connection. Nobody waits forever.
 
 ## Coding conventions

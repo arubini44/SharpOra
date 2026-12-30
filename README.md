@@ -66,7 +66,8 @@ SharpOra accepts the usual ODP.NET keywords:
 
 | Keyword | Meaning |
 |---|---|
-| `Data Source` | EZConnect (`host[:port]/service_name`) or a full connect descriptor, e.g. `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=dbhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCLPDB1)))` |
+| `Data Source` | EZConnect (`host[:port]/service_name`), a full connect descriptor, e.g. `(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=dbhost)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=ORCLPDB1)))`, or an alias of `tnsnames.ora` |
+| `Tns Admin` | Directory of `tnsnames.ora`. Without it, SharpOra uses the environment variable `TNS_ADMIN`, then `network/admin` below `ORACLE_HOME` |
 | `User Id`, `Password` | Credentials |
 | `Pooling` | Turns connection pooling on or off (default `true`) |
 | `Min Pool Size`, `Max Pool Size` | Pool size limits |
@@ -77,7 +78,11 @@ SharpOra accepts the usual ODP.NET keywords:
 | `DBA Privilege` | `SYSDBA` / `SYSOPER` logins |
 | `Persist Security Info` | Whether `ConnectionString` still contains the password after the connection is opened |
 
-`SharpOraConnectionStringBuilder` builds and parses these strings. SharpOra does not read `tnsnames.ora` yet. Passwords never appear in exception messages, logs or `ToString()` output.
+A `Data Source` that is a plain name is looked up in `tnsnames.ora` first (`IFILE` and the `NAMES.DEFAULT_DOMAIN` of `sqlnet.ora` are followed) and is a host name if there is no such alias.
+
+Keywords that only tune ODP.NET's own pool (`Incr Pool Size`, `Decr Pool Size`, `Pool Regulator`, `Self Tuning`, `Metadata Pooling`, `Statement Cache Purge`, `HA Events`, `Load Balancing`, `Application Continuity`) are accepted and have no effect. `Enlist=true` is refused, because SharpOra does not take part in `System.Transactions` transactions. Any other unknown keyword is an error.
+
+`SharpOraConnectionStringBuilder` builds and parses these strings. Passwords never appear in exception messages, logs or `ToString()` output.
 
 If you move a lot of data, a connect descriptor with `(SDU=65535)` allows larger network packets when the server is configured for them.
 
@@ -103,13 +108,33 @@ Parameters bind by name (`:name`) by default. Set `SharpOraCommand.BindByName = 
 
 - Connect and authenticate with O5LOGON using 11G and 12C verifiers. Connect redirects are followed.
 - Queries with array fetch, column metadata and a minimal `GetSchemaTable`. By default the number of rows per round trip grows with the size of the result; set `FetchSize` to fix it. `CommandBehavior.SchemaOnly` describes a query without executing it.
-- DML with affected row counts, `ExecuteScalar`, and transactions. Outside a transaction, statements autocommit, as in ODP.NET.
+- DML with affected row counts, `ExecuteScalar`, and transactions with savepoints (`Save`, `Rollback(name)`). Outside a transaction, statements autocommit, as in ODP.NET.
+- [Several open readers](#several-open-readers) on one connection.
 - [Array binding](#array-binding): one round trip for many rows.
 - PL/SQL anonymous blocks and stored procedures, including `OUT`/`IN OUT` parameters and `REF CURSOR` outputs. Result sets returned with `DBMS_SQL.RETURN_RESULT` are read with `ExecuteReader` and `NextResult`.
 - Oracle errors are raised as `SharpOraException`. `Number` holds the ORA code, and the error offset is included when the server sends one.
 - CLOB/BLOB reads and writes of any size.
 - Connection pool and statement cache.
+- `SharpOraDataAdapter` fills a `DataTable` and writes its changes back with the commands you give it. There is no command builder.
 - `CommandTimeout`, `Cancel()` and `CancellationToken`; see [Cancellation and timeouts](#cancellation-and-timeouts).
+
+### Several open readers
+
+A connection can have any number of open readers, and other commands can run while you read:
+
+```csharp
+await using var orders = await selectOrders.ExecuteReaderAsync();
+while (await orders.ReadAsync())
+{
+    selectLines.Parameters["order_id"].Value = orders.GetInt64(0);
+    await using var lines = await selectLines.ExecuteReaderAsync();
+    // ...
+}
+```
+
+The connection is still used by one operation at a time: take turns, do not call it from several threads at once. Each open reader keeps a cursor open on the server (see the `OPEN_CURSORS` parameter), so dispose readers when you are done. Closing the connection closes them all.
+
+What a commit or a rollback does to an open reader is up to the database, as with ODP.NET. After a commit, a reader goes on, but one with `FOR UPDATE` fails with ORA-01002 at its next fetch. After a rollback, also to a savepoint, readers opened since the changes that were undone fail in the same way. Outside a transaction every DML statement commits: to change rows while you read them with `FOR UPDATE`, use a transaction.
 
 ### Array binding
 
@@ -137,7 +162,8 @@ Servers on Linux/Unix notice an interrupt immediately only through an out-of-ban
 
 These are not supported yet:
 
-- TLS (TCPS), wallets, Native Network Encryption, `tnsnames.ora`.
+- TLS (TCPS), wallets, Native Network Encryption.
+- `System.Transactions` (`TransactionScope`): a connection does not notice it and commits on its own.
 - Kerberos, RADIUS and OS authentication.
 - Batching (`DbBatch`), and the JSON and VECTOR types: a query with such a column is refused with a clear error. Convert the column in SQL, for example with `JSON_SERIALIZE`.
 - Object types/UDTs, collections, XMLType, Advanced Queuing, DRCP, sharding, Application Continuity. The other columns of a query with an object column can still be read.
